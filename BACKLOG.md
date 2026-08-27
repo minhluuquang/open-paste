@@ -23,7 +23,8 @@
 - [x] Horizontal card carousel showing rich previews per content type:
   - [x] Text excerpt cards (formatted, truncated)
   - [x] Image thumbnail cards
-  - [x] Link preview cards with domain placeholder favicon
+  - [x] Link preview cards with domain placeholder
+    - [ ] Offline favicon and metadata cache
   - [x] Color swatch cards
   - [x] File icon cards
 - [x] Source app badge + relative timestamp on each card
@@ -87,7 +88,7 @@
 
 ## Milestone 9 — Polish & Community
 
-- [ ] Menu bar app with status icon and quick actions
+- [x] Menu bar app with status icon and quick actions
 - [ ] Dark mode / light mode following system appearance
 - [ ] Accessibility audit (VoiceOver labels, Dynamic Type on iOS, keyboard-only navigation)
 - [ ] Localization scaffolding (String Catalogs, at least en + one more)

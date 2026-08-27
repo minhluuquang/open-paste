@@ -102,41 +102,53 @@ struct Pinboard: Identifiable, Codable {
 
 ### SQLite Schema
 
-Two databases:
+OpenPaste currently uses one SQLite metadata database and an adjacent content-addressed blob directory. `SQLiteStorage` receives the database path, and `BlobStore` stores binary payloads beside it using SHA-256 filenames. FTS5 search is planned for Milestone 4 and is not present in migration 001.
 
-- **Metadata DB** (`clipboard.db`): structured rows with FTS5 virtual table for search
-- **Blob Store** (`blobs/`): content-addressable filesystem directory; filename = SHA-256 hash of content data
-
-This separation allows efficient metadata queries and avoids storing large binaries inside SQLite.
+Migration 001 currently creates:
 
 ```sql
 CREATE TABLE clipboard_items (
     id TEXT PRIMARY KEY,
     content_type TEXT NOT NULL,
-    blob_hash TEXT,
-    inline_text TEXT,
+    content_hash TEXT NOT NULL,
     search_text TEXT,
     source_app_bundle_id TEXT,
     source_app_name TEXT,
     created_at REAL NOT NULL,
     device_id TEXT NOT NULL,
-    pinboard_id TEXT,
-    metadata_json TEXT
-);
-
-CREATE VIRTUAL TABLE clipboard_fts USING fts5(
-    id UNINDEXED,
-    search_text,
-    content='clipboard_items',
-    content_rowid='rowid'
+    pinned_pinboard_id TEXT,
+    metadata TEXT NOT NULL
 );
 
 CREATE TABLE pinboards (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    color_index INTEGER NOT NULL,
-    sort_order INTEGER NOT NULL
+    color TEXT NOT NULL,
+    created_at REAL NOT NULL
 );
+
+CREATE TABLE tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+
+CREATE TABLE clipboard_item_tags (
+    item_id TEXT NOT NULL REFERENCES clipboard_items(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (item_id, tag_id)
+);
+
+CREATE TABLE migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at REAL NOT NULL
+);
+```
+
+Milestone 3 will evolve pinboards to support ordered membership and multiple boards per item:
+
+```sql
+ALTER TABLE pinboards ADD COLUMN color_index INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pinboards ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE pinboard_items (
     pinboard_id TEXT NOT NULL REFERENCES pinboards(id),
