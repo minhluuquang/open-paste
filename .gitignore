@@ -18,3 +18,9 @@ Pods/
 fastlane/report.xml
 fastlane/screenshots
 fastlane/test_output
+
+# Staged app bundle from script/build_and_run.sh
+dist/
+
+# Codex build cache
+OpenPasteCore/.codex-cache/

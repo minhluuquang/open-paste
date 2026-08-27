@@ -8,32 +8,32 @@
 
 ## Milestone 1 — Core Clipboard Engine (macOS)
 
-- [ ] Global pasteboard observer using `NSPasteboard.changeCount` polling
-- [ ] Capture text, rich text, URLs, images (TIFF/PNG), file references, colors
-- [ ] Content type detection and metadata extraction (source app, timestamp, size)
-- [ ] SQLite database schema for items, pinboards, tags
-- [ ] Binary blob storage for images/files with content-addressable hashing
-- [ ] Retention engine: configurable day-count to unlimited; silent deletion of oldest items when storage limit reached
-- [ ] App exclusion list: ignore captures from specified bundle IDs (password managers, etc.)
-- [ ] Pause/resume capture toggle (menu bar + keyboard shortcut)
+- [x] Global pasteboard observer using `NSPasteboard.changeCount` polling
+- [x] Capture text, rich text, URLs, images (TIFF/PNG), file references, colors
+- [x] Content type detection and metadata extraction (source app, timestamp, size)
+- [x] SQLite database schema for items, pinboards, tags
+- [x] Binary blob storage for images/files with content-addressable hashing
+- [x] Retention engine: configurable day-count to unlimited; silent deletion of oldest items when storage limit reached
+- [x] App exclusion list: ignore captures from specified bundle IDs (password managers, etc.)
+- [x] Pause/resume capture toggle (menu bar + keyboard shortcut)
 
 ## Milestone 2 — Visual History Panel (macOS)
 
-- [ ] Bottom-anchored panel window (non-activating `NSPanel`, `.floating` level)
-- [ ] Horizontal card carousel showing rich previews per content type:
-  - [ ] Text excerpt cards (formatted, truncated)
-  - [ ] Image thumbnail cards
-  - [ ] Link preview cards with favicon
-  - [ ] Color swatch cards
-  - [ ] File icon cards
-- [ ] Source app badge + relative timestamp on each card
-- [ ] Keyboard navigation (arrow keys, ⌘1–9 quick paste)
-- [ ] Click-to-paste interaction
-- [ ] Drag-and-drop from panel into any app
-- [ ] Paste-as-plain-text (Shift+Enter or configurable shortcut)
-- [ ] Panel resize by dragging top edge; Compact Mode collapse
-- [ ] Quick Look full preview (Space key)
-- [ ] In-place text editing (⌘E)
+- [x] Bottom-anchored panel window (non-activating `NSPanel`, `.floating` level)
+- [x] Horizontal card carousel showing rich previews per content type:
+  - [x] Text excerpt cards (formatted, truncated)
+  - [x] Image thumbnail cards
+  - [x] Link preview cards with domain placeholder favicon
+  - [x] Color swatch cards
+  - [x] File icon cards
+- [x] Source app badge + relative timestamp on each card
+- [x] Keyboard navigation (arrow keys, ⌘1–9 quick paste)
+- [x] Click-to-paste interaction
+- [x] Drag-and-drop from panel into any app
+- [x] Paste-as-plain-text (Shift+Enter or configurable shortcut)
+- [x] Panel resize by dragging top edge; Compact Mode collapse
+- [x] Quick Look full preview (Space key)
+- [x] In-place text editing (⌘E)
 
 ## Milestone 3 — Pinboards
 

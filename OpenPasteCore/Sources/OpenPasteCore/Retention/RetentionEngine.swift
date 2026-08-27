@@ -20,15 +20,44 @@ public final class RetentionEngine: RetentionManaging {
     public init() {}
 
     public func enforce(policy: RetentionPolicy, on items: [ClipboardItem]) -> [UUID] {
-        var expiredIDs: [UUID] = []
+        var candidatesByID: [UUID: ClipboardItem] = [:]
 
         if let maxDays = policy.maxAgeInDays {
-            let cutoff = Calendar.current.date(byAdding: .day, value: -maxDays, to: Date()) ?? Date()
-            for item in items where item.createdAt < cutoff && item.pinnedPinboardID == nil {
-                expiredIDs.append(item.id)
+            let cutoff = Date().addingTimeInterval(-TimeInterval(maxDays) * 86_400)
+            for item in items where isDeletable(item) && item.createdAt < cutoff {
+                candidatesByID[item.id] = item
             }
         }
 
-        return expiredIDs
+        if let storageLimit = policy.maxStorageBytes,
+           items.reduce(0) { $0 + Int64($1.contentData.count) } > storageLimit {
+            var retainedBytes = items.reduce(0) { $0 + Int64($1.contentData.count) }
+            let oldestFirst = items
+                .filter(isDeletable)
+                .sorted { lhs, rhs in
+                    if lhs.createdAt != rhs.createdAt {
+                        return lhs.createdAt < rhs.createdAt
+                    }
+                    return lhs.id.uuidString < rhs.id.uuidString
+                }
+
+            for item in oldestFirst where retainedBytes > storageLimit {
+                candidatesByID[item.id] = item
+                retainedBytes -= Int64(item.contentData.count)
+            }
+        }
+
+        return candidatesByID.values
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt < rhs.createdAt
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+            .map(\.id)
+    }
+
+    private func isDeletable(_ item: ClipboardItem) -> Bool {
+        item.pinnedPinboardID == nil
     }
 }

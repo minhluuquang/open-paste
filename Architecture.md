@@ -169,7 +169,16 @@ Insert row into SQLite
 Trigger FTS5 index update
     │
     ▼
-Emit notification → UI refreshes card carousel
+Emit pipeline insertion callback → AppDelegate refreshes HistoryService → UI refreshes card carousel
+
+### Milestone 2 macOS Panel Flow
+
+`PanelWindowController` owns the non-activating panel shell, resize handle, compact-mode
+state, and `HistoryPanelView`. `HistoryPanelView` renders ordered `ClipboardCardView`s and
+forwards selection/activation/deletion/editing events to the app delegate.
+`HistoryService` reads and orders storage data, while `PasteService` stages either the
+original representation or a UTF-8 text fallback onto the general pasteboard before
+sending a synthetic ⌘V event to the previously frontmost application.
 Queue CloudKit record for background sync
 ```
 
