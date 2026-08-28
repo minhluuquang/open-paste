@@ -38,11 +38,11 @@
 
 ## Milestone 3 — Pinboards
 
-- [ ] Named collections with color labels
-- [ ] Add/remove/reorder items within a pinboard
-- [ ] Pinboard tabs in the history panel
-- [ ] Drag item from history to pinboard
-- [ ] Pinboard items persist outside retention policy
+- [x] Named collections with color labels
+- [x] Add/remove/reorder items within a pinboard
+- [x] Pinboard tabs in the history panel
+- [x] Drag item from history to pinboard
+- [x] Pinboard items persist outside retention policy
 
 ## Milestone 4 — Search & Filters
 

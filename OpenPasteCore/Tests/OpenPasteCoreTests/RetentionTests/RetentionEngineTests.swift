@@ -22,7 +22,7 @@ struct RetentionEngineTests {
     }
 
     @Test func emptyHistoryReturnsEmpty() {
-        let result = RetentionEngine().enforce(policy: .unlimited, on: [])
+        let result = RetentionEngine().itemIDsToExpire(policy: .unlimited, on: [])
 
         #expect(result.isEmpty)
     }
@@ -31,8 +31,8 @@ struct RetentionEngineTests {
         let old = makeItem(id: UUID(), createdAt: now.addingTimeInterval(-86_400 * 2))
         let policy = RetentionPolicy(maxAgeInDays: nil, maxStorageBytes: nil)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: [old]).isEmpty)
-        #expect(RetentionEngine().enforce(policy: .unlimited, on: [old]).isEmpty)
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: [old]).isEmpty)
+        #expect(RetentionEngine().itemIDsToExpire(policy: .unlimited, on: [old]).isEmpty)
     }
 
     @Test func dayExpiryDeletesOldUnpinnedItems() {
@@ -44,10 +44,10 @@ struct RetentionEngineTests {
         ]
         let policy = RetentionPolicy(maxAgeInDays: 1)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: items) == [oldID])
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: items) == [oldID])
     }
 
-    @Test func dayExpirySkipsPinnedItems() {
+    @Test func dayExpiryIncludesPinnedItems() {
         let pinnedOldID = UUID()
         let unpinnedOldID = UUID()
         let items = [
@@ -56,7 +56,7 @@ struct RetentionEngineTests {
         ]
         let policy = RetentionPolicy(maxAgeInDays: 2)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: items) == [unpinnedOldID])
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: items) == [pinnedOldID, unpinnedOldID])
     }
 
     @Test func byteLimitDeletesOldestUntilUnderThreshold() {
@@ -70,10 +70,10 @@ struct RetentionEngineTests {
         ]
         let policy = RetentionPolicy(maxStorageBytes: 5)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: items) == [oldestID])
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: items) == [oldestID])
     }
 
-    @Test func byteLimitSkipsPinnedEvenIfOldest() throws {
+    @Test func byteLimitIncludesPinnedItemsInOldestFirstOrder() throws {
         let pinnedOldestID = UUID()
         let unpinnedMiddleID = UUID()
         let newestID = UUID()
@@ -84,10 +84,10 @@ struct RetentionEngineTests {
         ]
         let policy = RetentionPolicy(maxStorageBytes: 4)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: items) == [unpinnedMiddleID, newestID])
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: items) == [pinnedOldestID, unpinnedMiddleID])
     }
 
-    @Test func byteLimitWithPinnedOnlyOversizedHistoryReturnsEmpty() {
+    @Test func byteLimitExpiresOversizedPinnedHistory() {
         let pinnedOnly = makeItem(
             id: UUID(),
             createdAt: now.addingTimeInterval(-30),
@@ -96,7 +96,7 @@ struct RetentionEngineTests {
         )
         let policy = RetentionPolicy(maxStorageBytes: 1)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: [pinnedOnly]).isEmpty)
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: [pinnedOnly]) == [pinnedOnly.id])
     }
 
     @Test func mixedPolicyCombinesAndOrdersDeletionsOldestFirst() throws {
@@ -112,10 +112,11 @@ struct RetentionEngineTests {
         ]
         let policy = RetentionPolicy(maxAgeInDays: 1 / 24 / 60, maxStorageBytes: 7)
 
-        #expect(RetentionEngine().enforce(policy: policy, on: items) == [
+        #expect(RetentionEngine().itemIDsToExpire(policy: policy, on: items) == [
+            expiredPinnedID,
             oldestCandidateID,
             expiredRecentID,
-            retainedID
+            retainedID,
         ])
     }
 }

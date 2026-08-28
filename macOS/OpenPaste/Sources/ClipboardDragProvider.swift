@@ -1,6 +1,11 @@
 import AppKit
 import OpenPasteCore
 
+extension NSPasteboard.PasteboardType {
+    static let openPasteClipboardItemID = NSPasteboard.PasteboardType("io.openpaste.clipboard-item-id")
+    static let openPastePinboardID = NSPasteboard.PasteboardType("io.openpaste.pinboard-id")
+}
+
 enum ClipboardDragProvider {
     static func makePasteboard(for item: ClipboardItem) -> NSPasteboard {
         let pasteboard = NSPasteboard(name: .drag)
@@ -26,11 +31,11 @@ final class ClipboardPasteboardWriter: NSObject, NSPasteboardWriting {
     }
 
     func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
-        var types: [NSPasteboard.PasteboardType] = [.string]
+        var types: [NSPasteboard.PasteboardType] = [.openPasteClipboardItemID, .string]
         switch item.contentType {
         case .richText: types.append(.rtf)
         case .image: types.append(.tiff)
-        case .file: types = [.fileURL]
+        case .file: types = [.openPasteClipboardItemID, .fileURL]
         default: break
         }
         return types
@@ -40,6 +45,8 @@ final class ClipboardPasteboardWriter: NSObject, NSPasteboardWriting {
         forType type: NSPasteboard.PasteboardType
     ) -> Any? {
         switch type {
+        case .openPasteClipboardItemID:
+            return item.id.uuidString
         case .string:
             return PasteService.plainText(for: item)
         case .rtf:
@@ -54,5 +61,21 @@ final class ClipboardPasteboardWriter: NSObject, NSPasteboardWriting {
         default:
             return nil
         }
+    }
+}
+
+final class PinboardPasteboardWriter: NSObject, NSPasteboardWriting {
+    private let pinboardID: UUID
+
+    init(pinboardID: UUID) {
+        self.pinboardID = pinboardID
+    }
+
+    func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        [.openPastePinboardID]
+    }
+
+    func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        type == .openPastePinboardID ? pinboardID.uuidString : nil
     }
 }

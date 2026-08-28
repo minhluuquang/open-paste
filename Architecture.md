@@ -42,7 +42,7 @@ OpenPaste/
 │   ├── Sources/
 │   │   ├── Models/             # ClipboardItem, Pinboard, Tag, DeviceInfo
 │   │   ├── Capture/            # NSPasteboard observer, content type detection
-│   │   ├── Storage/            # SQLite wrapper, migrations, blob store
+│   │   ├── Storage/             # SQLite schema initializer, wrapper, blob store
 │   │   ├── Search/             # FTS5 integration, OCR indexing
 │   │   ├── Sync/               # CloudKit CKSyncEngine wrapper
 │   │   ├── Retention/          # Retention policy engine
@@ -96,15 +96,12 @@ struct Pinboard: Identifiable, Codable {
     var name: String
     var colorIndex: Int                   // index into curated palette
     var sortOrder: Int
-    var items: [UUID]                     // ordered references to ClipboardItems
 }
 ```
 
 ### SQLite Schema
 
-OpenPaste currently uses one SQLite metadata database and an adjacent content-addressed blob directory. `SQLiteStorage` receives the database path, and `BlobStore` stores binary payloads beside it using SHA-256 filenames. FTS5 search is planned for Milestone 4 and is not present in migration 001.
-
-Migration 001 currently creates:
+OpenPaste uses one SQLite metadata database and an adjacent content-addressed blob directory. `SQLiteStorage` receives the database path, `SQLiteSchema` creates the current disposable development schema, and `BlobStore` stores immutable binary payloads beside it using SHA-256 filenames:
 
 ```sql
 CREATE TABLE clipboard_items (
@@ -117,46 +114,33 @@ CREATE TABLE clipboard_items (
     created_at REAL NOT NULL,
     device_id TEXT NOT NULL,
     pinned_pinboard_id TEXT,
-    metadata TEXT NOT NULL
+    metadata TEXT NOT NULL,
+    is_in_history INTEGER NOT NULL DEFAULT 1
+        CHECK (is_in_history IN (0, 1)),
+    pinboard_position INTEGER
 );
 
 CREATE TABLE pinboards (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    color TEXT NOT NULL,
-    created_at REAL NOT NULL
+    name_key TEXT NOT NULL UNIQUE,
+    color_index INTEGER NOT NULL,
+    sort_order INTEGER NOT NULL
 );
 
-CREATE TABLE tags (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL
-);
-
-CREATE TABLE clipboard_item_tags (
-    item_id TEXT NOT NULL REFERENCES clipboard_items(id) ON DELETE CASCADE,
-    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    PRIMARY KEY (item_id, tag_id)
-);
-
-CREATE TABLE migrations (
-    version INTEGER PRIMARY KEY,
-    applied_at REAL NOT NULL
-);
+CREATE INDEX clipboard_items_history_created_at
+    ON clipboard_items(is_in_history, created_at DESC);
+CREATE INDEX clipboard_items_pinboard_position
+    ON clipboard_items(pinned_pinboard_id, pinboard_position);
 ```
 
-Milestone 3 will evolve pinboards to support ordered membership and multiple boards per item:
-
-```sql
-ALTER TABLE pinboards ADD COLUMN color_index INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE pinboards ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
-
-CREATE TABLE pinboard_items (
-    pinboard_id TEXT NOT NULL REFERENCES pinboards(id),
-    item_id TEXT NOT NULL REFERENCES clipboard_items(id),
-    position INTEGER NOT NULL,
-    PRIMARY KEY (pinboard_id, item_id)
-);
-```
+The schema is current-only. Development databases are disposable; reset the local
+database after changing these tables. An item belongs to at most one pinboard. Ordered membership lives only in
+`clipboard_items.pinned_pinboard_id` and `pinboard_position`; there is no multi-board
+join table or item-ID array in `Pinboard`. `is_in_history` independently controls
+Clipboard visibility. Retention physically deletes an expired unpinned row but changes
+an expired pinned row to `is_in_history = 0`, preserving board membership and order.
+Unpinning a board-only row deletes it so storage never retains an unreachable item.
 
 ## Clipboard Capture Pipeline
 
@@ -173,26 +157,38 @@ Check app exclusion list → skip if source bundle ID matches
 Extract searchable text (direct text or Vision OCR for images)
     │
     ▼
-Hash content → check for duplicate (same hash = update timestamp only)
+Hash content → update the existing stored UUID for duplicate content
     │
     ▼
-Write blob (if large) or inline text (if small)
-Insert row into SQLite
-Trigger FTS5 index update
+Write immutable content-addressed blob and insert/update the SQLite row
     │
     ▼
-Emit pipeline insertion callback → AppDelegate refreshes HistoryService → UI refreshes card carousel
-
-### Milestone 2 macOS Panel Flow
-
-`PanelWindowController` owns the non-activating panel shell, resize handle, compact-mode
-state, and `HistoryPanelView`. `HistoryPanelView` renders ordered `ClipboardCardView`s and
-forwards selection/activation/deletion/editing events to the app delegate.
-`HistoryService` reads and orders storage data, while `PasteService` stages either the
-original representation or a UTF-8 text fallback onto the general pasteboard before
-sending a synthetic ⌘V event to the previously frontmost application.
-Queue CloudKit record for background sync
+Fetch visible history → compute oldest-first retention candidates
+    │
+    ▼
+Expire candidates: delete unpinned rows; hide pinned rows from history
+    │
+    ▼
+Emit pipeline insertion callback → AppDelegate refreshes ClipboardLibraryService → UI refreshes the selected collection
 ```
+
+
+### Milestone 3 macOS Clipboard Library Flow
+
+`PanelWindowController` owns the non-activating translucent panel shell, resize handle,
+compact-mode state, and `ClipboardPanelView`. `ClipboardPanelView` composes
+`PinboardBarView` above ordered `ClipboardCardView`s and forwards collection selection,
+focused-item activation, multi-selection management, deletion, editing, and drag commits
+to the app delegate.
+
+`ClipboardLibraryService` caches visible history, ordered pinboards, and loaded board
+items behind `StorageServicing`. `AppDelegate` owns the panel-session
+`ClipboardCollectionSelection`, preserves it across hide/show, and falls back to
+Clipboard when the selected board disappears. Pinboard mutations cross one throwing
+`ClipboardPanelPinboardAction` delegate seam; the service refreshes affected caches only
+after the SQLite transaction succeeds. `PasteService` stages the focused item from the
+currently displayed collection before sending a synthetic ⌘V event to the previously
+frontmost application.
 
 ### Content Type Priority
 

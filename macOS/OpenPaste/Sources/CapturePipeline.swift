@@ -73,10 +73,9 @@ actor CapturePipeline {
 
         do {
             try storage.insert(item)
-            let items = try storage.fetchAll()
-            for expiredID in retentionEngine.enforce(policy: retentionPolicy, on: items) {
-                try storage.delete(id: expiredID)
-            }
+            let historyItems = try storage.fetchHistoryItems()
+            let expiredIDs = retentionEngine.itemIDsToExpire(policy: retentionPolicy, on: historyItems)
+            try storage.expireHistoryItems(ids: expiredIDs)
             onInsert?()
         } catch {
             NSLog("OpenPaste capture pipeline failed: \(error.localizedDescription)")

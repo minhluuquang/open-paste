@@ -7,17 +7,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarItem: NSStatusItem?
     private var pipeline: CapturePipeline?
     private var observer: PasteboardObserving?
-    private var historyService: HistoryService?
+    private var clipboardLibrary: ClipboardLibraryService?
+    private var collectionSelection = ClipboardCollectionSelection.history
     private var pasteTargetApplication: NSRunningApplication?
     private let pasteService = PasteService()
 
     init(storage: StorageServicing) {
         super.init()
-        historyService = HistoryService(storage: storage)
+        clipboardLibrary = ClipboardLibraryService(storage: storage)
         var exclusions = AppExclusionList()
         exclusions.add("com.apple.Passwords")
         pipeline = CapturePipeline(
-            captureService: SystemCaptureServiceAdapter.makeService(deviceID: Host.current().localizedName ?? "unknown"),
+            captureService: SystemCaptureServiceAdapter.makeService(
+                deviceID: Host.current().localizedName ?? "unknown"
+            ),
             exclusions: exclusions,
             storage: storage
         )
@@ -51,38 +54,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func buildStatusBarMenu() -> NSMenu {
         let menu = NSMenu()
-
-        let togglePanel = NSMenuItem(title: "Show History Panel", action: #selector(togglePanel(_:)), keyEquivalent: "v")
+        let togglePanel = NSMenuItem(
+            title: "Show Clipboard Panel",
+            action: #selector(togglePanel(_:)),
+            keyEquivalent: "v"
+        )
         togglePanel.keyEquivalentModifierMask = [.command, .shift]
         togglePanel.target = self
         menu.addItem(togglePanel)
 
-        let togglePause = NSMenuItem(title: "Resume Capture", action: #selector(toggleCapture(_:)), keyEquivalent: "p")
+        let togglePause = NSMenuItem(
+            title: "Resume Capture",
+            action: #selector(toggleCapture(_:)),
+            keyEquivalent: "p"
+        )
         togglePause.keyEquivalentModifierMask = [.command, .shift]
         togglePause.target = self
         menu.addItem(togglePause)
 
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit OpenPaste", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quit)
+        menu.addItem(
+            NSMenuItem(
+                title: "Quit OpenPaste",
+                action: #selector(NSApplication.terminate(_:)),
+                keyEquivalent: "q"
+            )
+        )
         return menu
     }
 
     private func setupMainMenu() {
         let mainMenu = NSMenu()
         let applicationMenu = NSMenu(title: "OpenPaste")
-        let hidePanel = NSMenuItem(title: "Toggle History Panel", action: #selector(togglePanel(_:)), keyEquivalent: "v")
+        let hidePanel = NSMenuItem(
+            title: "Toggle Clipboard Panel",
+            action: #selector(togglePanel(_:)),
+            keyEquivalent: "v"
+        )
         hidePanel.keyEquivalentModifierMask = [.command, .shift]
         hidePanel.target = self
         applicationMenu.addItem(hidePanel)
 
-        let pause = NSMenuItem(title: "Toggle Capture", action: #selector(toggleCapture(_:)), keyEquivalent: "p")
+        let pause = NSMenuItem(
+            title: "Toggle Capture",
+            action: #selector(toggleCapture(_:)),
+            keyEquivalent: "p"
+        )
         pause.keyEquivalentModifierMask = [.command, .shift]
         pause.target = self
         applicationMenu.addItem(pause)
 
         applicationMenu.addItem(.separator())
-        applicationMenu.addItem(NSMenuItem(title: "Quit OpenPaste", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        applicationMenu.addItem(
+            NSMenuItem(
+                title: "Quit OpenPaste",
+                action: #selector(NSApplication.terminate(_:)),
+                keyEquivalent: "q"
+            )
+        )
         let applicationItem = NSMenuItem()
         applicationItem.submenu = applicationMenu
         mainMenu.addItem(applicationItem)
@@ -90,10 +119,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func registerHotKeys() {
-        HotKeyCenter.shared.register(keyCode: 35, modifiers: NSEvent.ModifierFlags([.command, .shift])) { [weak self] in
+        HotKeyCenter.shared.register(
+            keyCode: 35,
+            modifiers: NSEvent.ModifierFlags([.command, .shift])
+        ) { [weak self] in
             Task { @MainActor in self?.toggleCapture(nil) }
         }
-        HotKeyCenter.shared.register(keyCode: 9, modifiers: NSEvent.ModifierFlags([.command, .shift])) { [weak self] in
+        HotKeyCenter.shared.register(
+            keyCode: 9,
+            modifiers: NSEvent.ModifierFlags([.command, .shift])
+        ) { [weak self] in
             Task { @MainActor in self?.togglePanel(nil) }
         }
     }
@@ -133,9 +168,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshPanelItems()
     }
 
-    private func refreshPanelItems() {
-        historyService?.reload()
-        panelController?.panelView.update(items: historyService?.items ?? [])
+    private func refreshPanelItems(reloadLibrary: Bool = true) {
+        guard let clipboardLibrary else { return }
+        if reloadLibrary {
+            clipboardLibrary.reload()
+        }
+        if case .pinboard(let pinboardID) = collectionSelection,
+           !clipboardLibrary.pinboards.contains(where: { $0.id == pinboardID }) {
+            collectionSelection = .history
+        }
+        do {
+            try clipboardLibrary.loadItems(for: collectionSelection)
+        } catch {
+            NSLog("OpenPaste clipboard collection load failed: \(error.localizedDescription)")
+            collectionSelection = .history
+        }
+        panelController?.panelView.update(
+            historyItems: clipboardLibrary.historyItems,
+            pinboards: clipboardLibrary.pinboards,
+            selection: collectionSelection,
+            displayedItems: clipboardLibrary.items(for: collectionSelection)
+        )
+        panelController?.maintainFullWidth()
+    }
+
+    private func selectCollection(_ selection: ClipboardCollectionSelection) {
+        collectionSelection = selection
+        refreshPanelItems(reloadLibrary: false)
     }
 
     private func activate(item: ClipboardItem, asPlainText: Bool) {
@@ -149,13 +208,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         Task {
-            // Register suppression strictly before staging: the actor hop
-            // guarantees the token exists before changeCount can advance.
             await pipeline?.suppressNextCapture()
             do {
                 try pasteService.stage(item, asPlainText: asPlainText)
-                historyService?.touch(item.id)
-                refreshPanelItems()
+                try clipboardLibrary?.touch(item)
+                refreshPanelItems(reloadLibrary: false)
                 NSApp.hide(nil)
                 if let targetApplication, targetProcessID != nil {
                     _ = targetApplication.activate()
@@ -187,34 +244,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-extension AppDelegate: @MainActor HistoryPanelViewDelegate {
-    func historyPanelView(_ view: HistoryPanelView, didSelect item: ClipboardItem) {}
+extension AppDelegate: ClipboardPanelViewDelegate {
+    func clipboardPanelView(_ view: ClipboardPanelView, didFocus item: ClipboardItem) {}
 
-    func historyPanelViewDidRequestDismiss(_ view: HistoryPanelView) {
+    func clipboardPanelViewDidRequestDismiss(_ view: ClipboardPanelView) {
         panelController?.dismissPanel()
     }
 
-    func historyPanelView(_ view: HistoryPanelView, didActivate item: ClipboardItem) {
+    func clipboardPanelView(_ view: ClipboardPanelView, didActivate item: ClipboardItem) {
         activate(item: item, asPlainText: false)
     }
 
-    func historyPanelView(_ view: HistoryPanelView, didRequestPlainTextFor item: ClipboardItem) {
+    func clipboardPanelView(_ view: ClipboardPanelView, didRequestPlainTextFor item: ClipboardItem) {
         activate(item: item, asPlainText: true)
     }
 
-    func historyPanelView(_ view: HistoryPanelView, didDelete item: ClipboardItem) {
-        historyService?.delete(item)
-        refreshPanelItems()
+    func clipboardPanelView(_ view: ClipboardPanelView, didDeleteItems itemIDs: [UUID]) throws {
+        try clipboardLibrary?.deleteItems(itemIDs)
+        refreshPanelItems(reloadLibrary: false)
     }
 
-    func historyPanelView(_ view: HistoryPanelView, didQuickSelectIndex index: Int) {
-        guard historyService?.items.indices.contains(index) == true,
-              let item = historyService?.items[index] else { return }
+    func clipboardPanelView(_ view: ClipboardPanelView, didQuickSelect item: ClipboardItem) {
         activate(item: item, asPlainText: false)
     }
 
-    func historyPanelView(_ view: HistoryPanelView, didCommitEdited item: ClipboardItem) {
-        historyService?.update(item)
-        refreshPanelItems()
+    func clipboardPanelView(_ view: ClipboardPanelView, didCommitEdited item: ClipboardItem) throws {
+        try clipboardLibrary?.update(item)
+        refreshPanelItems(reloadLibrary: false)
+    }
+
+    func clipboardPanelView(_ view: ClipboardPanelView, didSelect collection: ClipboardCollectionSelection) {
+        selectCollection(collection)
+    }
+
+    func clipboardPanelView(_ view: ClipboardPanelView, didRequestCollectionCycle offset: Int) {
+        let collections: [ClipboardCollectionSelection] = [.history]
+            + (clipboardLibrary?.pinboards.map { .pinboard($0.id) } ?? [])
+        guard !collections.isEmpty else { return }
+        let currentIndex = collections.firstIndex(of: collectionSelection) ?? 0
+        let nextIndex = ((currentIndex + offset) % collections.count + collections.count) % collections.count
+        selectCollection(collections[nextIndex])
+    }
+
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        perform action: ClipboardPanelPinboardAction
+    ) throws -> Pinboard? {
+        guard let clipboardLibrary else { return nil }
+        let result: Pinboard?
+        switch action {
+        case .create(let name, let colorIndex, let itemIDs):
+            let pinboard = try clipboardLibrary.createPinboard(
+                name: name,
+                colorIndex: colorIndex,
+                containing: itemIDs
+            )
+            collectionSelection = .pinboard(pinboard.id)
+            try clipboardLibrary.loadItems(for: collectionSelection)
+            result = pinboard
+        case .update(let id, let name, let colorIndex):
+            try clipboardLibrary.updatePinboard(id: id, name: name, colorIndex: colorIndex)
+            result = nil
+        case .deletePinboard(let id):
+            try clipboardLibrary.deletePinboardAndItems(id: id)
+            collectionSelection = .history
+            result = nil
+        case .movePinboard(let id, let index):
+            try clipboardLibrary.movePinboard(id: id, to: index)
+            result = nil
+        case .moveItems(let itemIDs, let pinboardID, let index):
+            try clipboardLibrary.moveItems(itemIDs, toPinboard: pinboardID, at: index)
+            result = nil
+        case .unpinItems(let itemIDs):
+            try clipboardLibrary.unpinItems(itemIDs)
+            result = nil
+        }
+        refreshPanelItems(reloadLibrary: false)
+        return result
     }
 }

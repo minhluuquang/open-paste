@@ -70,7 +70,7 @@ case "$MODE" in
     # LLDB drops you at the prompt BEFORE launch — set breakpoints, then type: run
     echo "-- debug cheatsheet ----------------------------------"
     echo "  br set -f CapturePipeline.swift -l 42   # capture path"
-    echo "  br set -f HistoryPanelView.swift -l 98  # update(items:)"
+    echo "  br set -f ClipboardPanelView.swift -l 74  # update collections"
     echo "  run            # start the app under the debugger"
     echo "  po item        # once paused: print object"
     echo "  watchpoint set variable isPaused"

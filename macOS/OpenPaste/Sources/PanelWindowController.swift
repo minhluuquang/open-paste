@@ -1,14 +1,16 @@
 import AppKit
 
 final class PanelWindowController: NSWindowController {
-    let panelView = HistoryPanelView(frame: .zero)
+    let panelView = ClipboardPanelView(frame: .zero)
     var isCompact = false
+    private var normalHeight: CGFloat = 250
+    private var panelWidthConstraint: NSLayoutConstraint?
     private var compactHeightConstraint: NSLayoutConstraint?
     private var resizeHandle: PanelResizeHandleView?
 
     init() {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 800, height: 200),
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 250),
             styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -19,8 +21,8 @@ final class PanelWindowController: NSWindowController {
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.backgroundColor = NSColor.white
-        panel.isOpaque = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
         panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
@@ -35,16 +37,25 @@ final class PanelWindowController: NSWindowController {
 
     private func setupContent() {
         guard let window else { return }
-        let panelBackground = NSView()
+        let panelBackground = NSVisualEffectView()
+        panelBackground.material = .hudWindow
+        panelBackground.blendingMode = .behindWindow
+        panelBackground.state = .active
         panelBackground.wantsLayer = true
-        panelBackground.layer?.backgroundColor = NSColor.white.cgColor
-        panelBackground.translatesAutoresizingMaskIntoConstraints = false
+        panelBackground.layer?.cornerRadius = 12
+        panelBackground.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        panelBackground.layer?.masksToBounds = true
+        panelBackground.translatesAutoresizingMaskIntoConstraints = true
+        panelBackground.autoresizingMask = [.width, .height]
         panelView.translatesAutoresizingMaskIntoConstraints = false
         panelBackground.addSubview(panelView)
         let resizeHandle = PanelResizeHandleView()
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
         panelBackground.addSubview(resizeHandle)
         window.contentView = panelBackground
+        let panelWidthConstraint = panelView.widthAnchor.constraint(equalToConstant: window.frame.width)
+        panelWidthConstraint.isActive = true
+        self.panelWidthConstraint = panelWidthConstraint
         let compactHeight = panelView.heightAnchor.constraint(equalToConstant: 60)
         compactHeight.isActive = false
         compactHeightConstraint = compactHeight
@@ -64,9 +75,14 @@ final class PanelWindowController: NSWindowController {
     }
 
     func showPanel() {
-        positionOnActiveScreen()
         window?.makeKeyAndOrderFront(nil)
+        positionOnActiveScreen()
         window?.makeFirstResponder(panelView)
+    }
+
+    func maintainFullWidth() {
+        window?.contentView?.layoutSubtreeIfNeeded()
+        positionOnActiveScreen()
     }
 
     func dismissPanel() {
@@ -94,17 +110,23 @@ final class PanelWindowController: NSWindowController {
             NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: newHeight),
             display: true
         )
+        if !isCompact {
+            normalHeight = newHeight
+        }
     }
-
     private func positionOnActiveScreen() {
         guard let window, let screen = NSScreen.main else { return }
         let visibleFrame = screen.visibleFrame
-        let height = isCompact ? 60 : min(window.frame.height, visibleFrame.height / 2)
+        let height = isCompact ? 60 : min(normalHeight, visibleFrame.height / 2)
         let width = visibleFrame.width
+        window.minSize = NSSize(width: width, height: 60)
+        window.maxSize = NSSize(width: width, height: visibleFrame.height / 2)
+        panelWidthConstraint?.constant = width
         window.setFrame(
             NSRect(x: visibleFrame.minX, y: visibleFrame.minY, width: width, height: height),
             display: true
         )
+        window.setContentSize(NSSize(width: width, height: height))
     }
 }
 

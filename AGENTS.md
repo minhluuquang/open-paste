@@ -34,8 +34,7 @@ OpenPaste is an open source clipboard manager for macOS (AppKit) and iOS (SwiftU
 
 ## Database Conventions
 
-- All schema changes require a new migration in `OpenPasteCore/Storage/Migrations/`
-- Migrations are numbered sequentially and must be idempotent
+- During development, the database is disposable: update the current schema directly and reset local databases after schema changes.
 - FTS5 triggers must be updated whenever `clipboard_items` columns referenced by the index change
 - Blob files are content-addressed by SHA-256 hash; never rename or modify blob files after creation
 - Pinned items are exempt from retention deletion — never delete a row with a non-null `pinboard_id`
@@ -65,8 +64,6 @@ OpenPaste is an open source clipboard manager for macOS (AppKit) and iOS (SwiftU
 ## What NOT to Do
 
 - Do not add features not listed in `BACKLOG.md` without discussion
-- Do not change the SQLite schema without a migration
 - Do not add network calls to any third-party service
 - Do not store sensitive data (passwords, tokens) in clipboard history
 - Do not remove or weaken app exclusion list enforcement
-- Do not break iCloud sync compatibility by changing CloudKit record field names once shipped

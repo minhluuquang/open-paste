@@ -68,10 +68,7 @@ struct CaptureServiceTests {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("openpaste-dedupe-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let storage = try SQLiteStorage(
-            path: directory.appendingPathComponent("history.sqlite").path,
-            migrations: [CreateInitialSchemaMigration()]
-        )
+        let storage = try SQLiteStorage(path: directory.appendingPathComponent("history.sqlite").path)
         try storage.insert(ClipboardItem(contentType: .text, contentData: Data("same".utf8), deviceID: "test"))
         try storage.insert(ClipboardItem(contentType: .text, contentData: Data("other".utf8), deviceID: "test"))
         try storage.insert(ClipboardItem(contentType: .text, contentData: Data("same".utf8), deviceID: "test"))

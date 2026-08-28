@@ -1,8 +1,11 @@
 import AppKit
 import OpenPasteCore
 
+@MainActor
 protocol ClipboardCardViewDelegate: AnyObject {
-    func clipboardCardViewDidTap(_ card: ClipboardCardView)
+    func clipboardCardView(_ card: ClipboardCardView, didClickWith event: NSEvent)
+    func clipboardCardViewDragItems(_ card: ClipboardCardView) -> [ClipboardItem]
+    func clipboardCardViewMenu(_ card: ClipboardCardView) -> NSMenu?
 }
 
 final class ClipboardCardView: NSView {
@@ -321,17 +324,29 @@ final class ClipboardCardView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         pendingDragEvent = nil
-        delegate?.clipboardCardViewDidTap(self)
+        delegate?.clipboardCardView(self, didClickWith: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let item,
-              let pendingDragEvent,
-              abs(event.locationInWindow.x - pendingDragEvent.locationInWindow.x) > 6 else { return }
-        let draggingItem = NSDraggingItem(pasteboardWriter: ClipboardPasteboardWriter(item: item))
-        draggingItem.setDraggingFrame(bounds, contents: self)
-        dragSession = beginDraggingSession(with: [draggingItem], event: pendingDragEvent, source: DragSource.shared)
-        dragSession?.draggingFormation = .none
+        guard let item, let pendingDragEvent else { return }
+        let deltaX = event.locationInWindow.x - pendingDragEvent.locationInWindow.x
+        let deltaY = event.locationInWindow.y - pendingDragEvent.locationInWindow.y
+        guard hypot(deltaX, deltaY) >= 6 else { return }
+        let items = delegate?.clipboardCardViewDragItems(self) ?? [item]
+        let draggingItems = items.enumerated().map { offset, draggedItem in
+            let draggingItem = NSDraggingItem(pasteboardWriter: ClipboardPasteboardWriter(item: draggedItem))
+            let inset = CGFloat(min(offset, 3)) * 3
+            draggingItem.setDraggingFrame(bounds.offsetBy(dx: inset, dy: -inset), contents: self)
+            return draggingItem
+        }
+        guard !draggingItems.isEmpty else { return }
+        dragSession = beginDraggingSession(with: draggingItems, event: pendingDragEvent, source: DragSource.shared)
+        dragSession?.draggingFormation = .pile
+        self.pendingDragEvent = nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        delegate?.clipboardCardViewMenu(self)
     }
 
     @MainActor
@@ -342,7 +357,7 @@ final class ClipboardCardView: NSView {
             _ session: NSDraggingSession,
             sourceOperationMaskFor draggingContext: NSDraggingContext
         ) -> NSDragOperation {
-            .copy
+            draggingContext == .withinApplication ? .move : .copy
         }
     }
 }

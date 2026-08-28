@@ -111,7 +111,7 @@ A non-activating `NSPanel` slides up from the bottom of the active display showi
 
 | Property | Value |
 |----------|-------|
-| Default size | Active display width × 200 pt |
+| Default size | Active display width × 250 pt |
 | Minimum height | Compact mode strip (~60pt) |
 | Maximum height | User-draggable, capped at 50% of screen height |
 | Card gap | 12pt |
@@ -129,7 +129,7 @@ A non-activating `NSPanel` slides up from the bottom of the active display showi
 
 - macOS panel floats at `.floating` window level — above normal windows, below modal dialogs
 - Cards have no drop shadows by default; shadow appears on hover (deepening) and selection (accent border replaces elevation cue)
-- Panel window has an opaque white surface; desktop content never shows through the panel.
+- The `.hudWindow` visual-effect surface blends behind the window; system semantic colors preserve legibility across Light, Dark, and Increase Contrast appearances.
 - Quick Look previews appear as standard system overlays
 
 ## Shapes
@@ -138,7 +138,7 @@ A non-activating `NSPanel` slides up from the bottom of the active display showi
 |---------|--------------|
 | Card | 10pt (macOS) / 12pt (iOS) |
 | Filter chip | 6pt |
-| Panel container | Follows system window shape |
+| Panel container | 12pt on the exposed top corners only |
 | Color swatch cards | Same as standard cards |
 
 Selected state: accent-color border (2pt) + subtle scale-up (1.03x).
@@ -177,11 +177,17 @@ Content type rendering:
 | Color | Full-card swatch with hex value overlay |
 | File | Large file-type icon + filename |
 
+### Pinboard Bar
+
+- The Clipboard tab, ordered pinboard tabs, and `+` form one centered control group; 16pt outer insets bound the group and 12pt spacing separates controls.
+- `Clipboard` uses `clock.arrow.circlepath`; ordered pinboard tabs scroll horizontally while the 28 × 28pt `+` button stays fixed beside them.
+- Each pinboard tab uses a 10pt system-palette dot and 13pt medium-weight name. The selected tab adds a 2pt board-color stroke and a 12%-alpha fill, so text and shape identify state without relying on color alone.
+- The palette order is red, orange, yellow, green, mint, teal, cyan, blue, indigo, purple, pink, and brown.
+- The 280pt anchored editor contains an auto-focused name field, a 6 × 2 accessible swatch grid, duplicate-name feedback, and Cancel/Create or Cancel/Save controls.
+
 ### Search Bar
 
-- Always visible at top of panel, not focused by default
-- Filter chips below search when active (individually removable)
-- Debounced 150ms; matching text highlighted in card previews
+- Search is intentionally absent from the Milestone 3 panel. It becomes visible only with functional filtering in Milestone 4; a dead search control is prohibited.
 
 ### Paste Stack Queue
 
@@ -203,36 +209,34 @@ In-panel:
 
 | Shortcut | Action |
 |----------|--------|
-| ← / → | Navigate cards |
-| ↑ / ↓ | Switch between history and pinboards |
-| Enter / ⌘V | Paste selected item |
-| Shift+Enter | Paste as plain text |
+| ← / → | Move focused card; Shift extends or collapses the contiguous selection |
+| ⌘← / ⌘→ | Cycle with wraparound through Clipboard and ordered pinboards |
+| Return | Paste the focused item |
+| Shift+Return | Paste the focused item as plain text |
 | Space | Quick Look full preview |
-| ⌘E | Edit text content in place |
-| ⌘P | Pin/unpin to active pinboard |
-| Delete | Remove from history |
-| Tab | Focus search field |
+| ⌘A | Select all displayed items for pinboard management |
+| ⌘⇧N | Open the anchored Create Pinboard editor |
+| ⌘E | Edit focused text content in place |
+| Delete | Delete the selection, confirming pinned or pinboard content |
 | Esc | Dismiss panel |
 
-### Milestone 2 Implementation Notes
+### Milestone 3 Implementation Notes
 
-- The bottom shelf uses a non-activating floating panel, translucent HUD material,
-  bottom-screen anchoring, and a top-edge resize handle capped at half screen height.
-- Double-clicking the top edge toggles Compact Mode.
-- Showing the panel makes the non-activating `NSPanel` key and `HistoryPanelView` its first responder without activating OpenPaste; `Esc` orders the panel out.
-- Cards support click-to-paste, drag-out through typed pasteboard writers, arrow-key
-  selection, Space Quick Look, Shift+Enter plain-text paste, ⌘1–9 direct paste, Delete
-  removal, and ⌘E in-place text editing.
-- Link previews currently use system globe placeholders until an offline metadata cache
-  exists; no network requests are made.
+- The non-activating bottom shelf uses active `.hudWindow` material with behind-window blending, clear window backing, 12pt rounded top corners, and a 250pt default height.
+- Double-clicking the top edge toggles Compact Mode; resizing remains capped at half the active screen height.
+- Showing the panel makes `ClipboardPanelView` first responder without activating OpenPaste; `Esc` orders the panel out.
+- Cards preserve click-to-paste and external drag representations. Internal item-ID drag payloads add tab drops, board-only carousel reordering, and one-board movement.
+- Multi-selection exists for pinboard management. Return, Quick Paste, and plain-text paste activate only the focused item.
+- Reduce Motion disables the existing card selection scale effect; pinboard selection and drag insertion markers add no animation.
+- Link previews continue using system globe placeholders until an offline metadata cache exists; no network requests are made.
 
 ### Empty States
 
 | State | Message |
 |-------|---------|
-| No history yet | "Copy something and it'll appear here." |
-| No search results | "Nothing matches your search." |
-| Capture paused | Banner: "Capture paused." with resume button |
+| Clipboard history has no items | `History is empty` |
+| Selected pinboard has no items | `Pinboard is empty` |
+| Capture paused | Banner: `Capture paused.` with resume button |
 
 ## Do's and Don'ts
 

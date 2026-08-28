@@ -31,7 +31,7 @@ struct SQLiteStorageTests {
         try storage.insert(item)
 
         #expect(try storage.count() == 1)
-        let fetched = try storage.fetchAll()
+        let fetched = try storage.fetchHistoryItems()
         #expect(fetched.count == 1)
         #expect(fetched.first?.id == item.id)
         #expect(fetched.first?.contentData == item.contentData)
@@ -39,32 +39,35 @@ struct SQLiteStorageTests {
         #expect(fetched.first?.pinnedPinboardID == nil)
     }
 
-    @Test func deletesUnpinnedItemsOnly() throws {
+    @Test func permanentlyDeletesPinnedAndUnpinnedItems() throws {
         let (storage, _) = try makeStorage()
         let unpinned = makeItem()
-        let pinned = makeItem(pinboardID: UUID())
+        let pinned = ClipboardItem(
+            contentType: .text,
+            contentData: Data("pinned clipboard item".utf8),
+            createdAt: Date(timeIntervalSince1970: 123_457),
+            deviceID: "test-device"
+        )
         try storage.insert(unpinned)
         try storage.insert(pinned)
+        _ = try storage.createPinboard(name: "Saved", colorIndex: 0, containing: [pinned.id])
 
-        try storage.delete(id: unpinned.id)
+        try storage.deleteItems(ids: [unpinned.id, pinned.id])
 
-        #expect(try storage.count() == 1)
-    #expect(throws: SQLiteStorageError.pinnedItemProtected.self) {
-            try storage.delete(id: pinned.id)
-        }
+        #expect(try storage.count() == 0)
     }
 
-    @Test func rerunsMigrationsIdempotently() throws {
+    @Test func reopensCurrentSchemaWithoutChangingData() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let databaseURL = directory.appendingPathComponent("history.sqlite")
-        _ = try SQLiteStorage(path: databaseURL.path)
-        let reopened = try SQLiteStorage(path: databaseURL.path)
+        let storage = try SQLiteStorage(path: databaseURL.path)
         let item = makeItem()
+        try storage.insert(item)
 
-        try reopened.insert(item)
+        let reopened = try SQLiteStorage(path: databaseURL.path)
 
         #expect(try reopened.count() == 1)
-        #expect(try reopened.fetchAll().first?.id == item.id)
+        #expect(try reopened.fetchHistoryItems().first?.id == item.id)
     }
     @Test func duplicateContentKeepsOneEntryAndBumpsTimestamp() throws {
         let (storage, _) = try makeStorage()
@@ -81,7 +84,7 @@ struct SQLiteStorageTests {
         try storage.insert(recapture)
 
         #expect(try storage.count() == 1)
-        let fetched = try storage.fetchAll()
+        let fetched = try storage.fetchHistoryItems()
         #expect(fetched.first?.id == original.id)
         #expect(fetched.first.map { abs($0.createdAt.timeIntervalSince(recapture.createdAt)) < 0.001 } == true)
         #expect(fetched.first?.searchText == recapture.searchText)
