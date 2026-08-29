@@ -50,6 +50,7 @@ public struct SystemCaptureService: ClipboardCapturing, Sendable {
         case .richText(let data):
             contentType = .richText
             contentData = data
+            searchText = richTextSearchText(from: data)
         case .image(let data):
             contentType = .image
             contentData = data
@@ -80,6 +81,17 @@ public struct SystemCaptureService: ClipboardCapturing, Sendable {
             deviceID: deviceID,
             metadata: ["byteSize": String(contentData.count)]
         )
+    }
+
+    private static func richTextSearchText(from data: Data) -> String? {
+        guard let attributedString = try? NSAttributedString(
+            data: data,
+            options: [.documentType: NSAttributedString.DocumentType.rtf],
+            documentAttributes: nil
+        ) else {
+            return nil
+        }
+        return attributedString.string
     }
 
     #if os(macOS)

@@ -80,15 +80,16 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
         sqlite3_close_v2(database)
     }
 
-    public func insert(_ item: ClipboardItem) throws {
+    @discardableResult
+    public func insert(_ item: ClipboardItem) throws -> UUID {
         let metadataData = try JSONEncoder().encode(item.metadata)
         guard let metadata = String(data: metadataData, encoding: .utf8) else {
             throw SQLiteStorageError.invalidData
         }
 
-        try queue.sync {
+        return try queue.sync {
             let contentHash = try blobs.write(item.contentData)
-            try withTransaction {
+            return try withTransaction {
                 if try clipboardItemExists(id: item.id) {
                     try updateExistingItem(
                         id: item.id,
@@ -97,7 +98,7 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
                         metadata: metadata,
                         restoreHistoryVisibility: false
                     )
-                    return
+                    return item.id
                 }
 
                 if let storedID = try firstItemID(withContentHash: contentHash) {
@@ -108,7 +109,7 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
                         metadata: metadata,
                         restoreHistoryVisibility: true
                     )
-                    return
+                    return storedID
                 }
 
                 let position: Int?
@@ -143,6 +144,7 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
                         .integer(position.map(Int64.init)),
                     ]
                 )
+                return item.id
             }
         }
     }
@@ -361,6 +363,47 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
         }
     }
 
+    public func updateSearchText(_ searchText: String?, forItemID id: UUID) throws -> Bool {
+        try queue.sync {
+            try execute(
+                "UPDATE clipboard_items SET search_text = ? WHERE id = ?",
+                bindings: [.text(searchText), .text(id.uuidString)]
+            )
+            return sqlite3_changes(database) > 0
+        }
+    }
+
+    public func search(
+        _ request: ClipboardSearchRequest
+    ) async throws -> [ClipboardSearchResult] {
+        let cancellationToken = SQLiteSearchCancellationToken()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    do {
+                        try cancellationToken.checkCancellation()
+                        continuation.resume(
+                            returning: try searchLocked(
+                                request,
+                                cancellationToken: cancellationToken
+                            )
+                        )
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancellationToken.cancel()
+        }
+    }
+
+    public func fetchSearchFilterOptions() throws -> ClipboardSearchFilterOptions {
+        try queue.sync {
+            try fetchSearchFilterOptionsLocked()
+        }
+    }
+
     public func count() throws -> Int {
         try queue.sync {
             try query("SELECT COUNT(*) FROM clipboard_items") { row in
@@ -384,28 +427,194 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
             """,
             bindings: bindings
         ) { row in
-            guard let identifier = row.uuid(0),
-                  let contentTypeRaw = row.text(1),
-                  let contentType = ContentType(rawValue: contentTypeRaw),
-                  let contentHash = row.text(2),
-                  let createdAt = row.date(6),
-                  let deviceID = row.text(7) else {
+            try self.clipboardItem(from: row)
+        }
+    }
+
+    private func searchLocked(
+        _ request: ClipboardSearchRequest,
+        cancellationToken: SQLiteSearchCancellationToken
+    ) throws -> [ClipboardSearchResult] {
+        var joins: [String] = []
+        var clauses = [
+            "(clipboard_items.is_in_history = 1 OR clipboard_items.pinned_pinboard_id IS NOT NULL)"
+        ]
+        var bindings: [Binding] = []
+
+        if let expression = ClipboardFTSQueryCompiler.compile(request.query) {
+            joins.append(
+                "JOIN clipboard_items_fts ON clipboard_items_fts.rowid = clipboard_items.rowid"
+            )
+            clauses.append("clipboard_items_fts MATCH ?")
+            bindings.append(.text(expression))
+        }
+
+        let storedContentTypes = Set(
+            request.filters.contentTypes.flatMap { searchType in
+                searchType.storedContentTypes.map(\.rawValue)
+            }
+        ).sorted()
+        appendSearchValues(
+            storedContentTypes,
+            column: "clipboard_items.content_type",
+            clauses: &clauses,
+            bindings: &bindings
+        )
+        appendSearchValues(
+            request.filters.sourceAppBundleIDs.sorted(),
+            column: "clipboard_items.source_app_bundle_id",
+            clauses: &clauses,
+            bindings: &bindings
+        )
+        appendSearchValues(
+            request.filters.deviceIDs.sorted(),
+            column: "clipboard_items.device_id",
+            clauses: &clauses,
+            bindings: &bindings
+        )
+        appendSearchValues(
+            request.filters.pinboardIDs.map(\.uuidString).sorted(),
+            column: "clipboard_items.pinned_pinboard_id",
+            clauses: &clauses,
+            bindings: &bindings
+        )
+
+        if let dateInterval = request.filters.dateInterval {
+            clauses.append("clipboard_items.created_at >= ?")
+            clauses.append("clipboard_items.created_at < ?")
+            bindings.append(.double(dateInterval.start.timeIntervalSince1970))
+            bindings.append(.double(dateInterval.end.timeIntervalSince1970))
+        }
+
+        let sql = """
+            SELECT clipboard_items.id, clipboard_items.content_type, clipboard_items.content_hash,
+                   clipboard_items.search_text, clipboard_items.source_app_bundle_id,
+                   clipboard_items.source_app_name, clipboard_items.created_at,
+                   clipboard_items.device_id, clipboard_items.pinned_pinboard_id,
+                   clipboard_items.metadata, clipboard_items.is_in_history
+            FROM clipboard_items
+            \(joins.joined(separator: "\n"))
+            WHERE \(clauses.joined(separator: " AND "))
+            ORDER BY clipboard_items.created_at DESC, clipboard_items.id
+            """
+
+        try cancellationToken.checkCancellation()
+        return try query(sql, bindings: bindings) { row in
+            try cancellationToken.checkCancellation()
+            let item = try self.clipboardItem(from: row)
+            var locations: [ClipboardSearchLocation] = []
+            if row.integer(10) == 1 {
+                locations.append(.history)
+            }
+            if let pinboardID = item.pinnedPinboardID {
+                locations.append(.pinboard(pinboardID))
+            }
+            return ClipboardSearchResult(item: item, locations: locations)
+        }
+    }
+
+    private func fetchSearchFilterOptionsLocked() throws -> ClipboardSearchFilterOptions {
+        let sourceRows: [(bundleID: String, name: String?)] = try query(
+            """
+            SELECT source_app_bundle_id, source_app_name
+            FROM clipboard_items
+            WHERE (is_in_history = 1 OR pinned_pinboard_id IS NOT NULL)
+              AND source_app_bundle_id IS NOT NULL
+              AND TRIM(source_app_bundle_id) <> ''
+            ORDER BY created_at DESC, id
+            """
+        ) { row in
+            guard let bundleID = row.text(0) else {
                 throw SQLiteStorageError.invalidData
             }
-
-            return ClipboardItem(
-                id: identifier,
-                contentType: contentType,
-                contentData: try self.blobs.read(hash: contentHash),
-                searchText: row.text(3),
-                sourceAppBundleID: row.text(4),
-                sourceAppName: row.text(5),
-                createdAt: createdAt,
-                deviceID: deviceID,
-                pinnedPinboardID: row.uuid(8),
-                metadata: try Self.decodeMetadata(row.text(9))
-            )
+            return (bundleID, row.text(1))
         }
+
+        var appNamesByBundleID: [String: String] = [:]
+        var bundleIDsWithNames = Set<String>()
+        for sourceRow in sourceRows {
+            if appNamesByBundleID[sourceRow.bundleID] == nil {
+                appNamesByBundleID[sourceRow.bundleID] = sourceRow.bundleID
+            }
+            let name = sourceRow.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !name.isEmpty, bundleIDsWithNames.insert(sourceRow.bundleID).inserted {
+                appNamesByBundleID[sourceRow.bundleID] = name
+            }
+        }
+
+        let sourceApps = appNamesByBundleID.map { bundleID, name in
+            ClipboardSearchSourceAppOption(bundleID: bundleID, name: name)
+        }.sorted { lhs, rhs in
+            let nameOrder = compareSearchLabels(lhs.name, rhs.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return compareSearchLabels(lhs.bundleID, rhs.bundleID) == .orderedAscending
+        }
+
+        let deviceIDs = try Set(query(
+            """
+            SELECT DISTINCT device_id
+            FROM clipboard_items
+            WHERE (is_in_history = 1 OR pinned_pinboard_id IS NOT NULL)
+              AND TRIM(device_id) <> ''
+            """
+        ) { row in
+            guard let deviceID = row.text(0) else {
+                throw SQLiteStorageError.invalidData
+            }
+            return deviceID
+        }).sorted { lhs, rhs in
+            let order = compareSearchLabels(lhs, rhs)
+            return order == .orderedAscending || (order == .orderedSame && lhs < rhs)
+        }
+
+        return ClipboardSearchFilterOptions(sourceApps: sourceApps, deviceIDs: deviceIDs)
+    }
+
+    private func appendSearchValues(
+        _ values: [String],
+        column: String,
+        clauses: inout [String],
+        bindings: inout [Binding]
+    ) {
+        guard !values.isEmpty else { return }
+        let placeholders = Array(repeating: "?", count: values.count).joined(separator: ", ")
+        clauses.append("\(column) IN (\(placeholders))")
+        bindings.append(contentsOf: values.map { .text($0) })
+    }
+
+    private func clipboardItem(from row: SQLiteRow) throws -> ClipboardItem {
+        guard let identifier = row.uuid(0),
+              let contentTypeRaw = row.text(1),
+              let contentType = ContentType(rawValue: contentTypeRaw),
+              let contentHash = row.text(2),
+              let createdAt = row.date(6),
+              let deviceID = row.text(7) else {
+            throw SQLiteStorageError.invalidData
+        }
+
+        return ClipboardItem(
+            id: identifier,
+            contentType: contentType,
+            contentData: try blobs.read(hash: contentHash),
+            searchText: row.text(3),
+            sourceAppBundleID: row.text(4),
+            sourceAppName: row.text(5),
+            createdAt: createdAt,
+            deviceID: deviceID,
+            pinnedPinboardID: row.uuid(8),
+            metadata: try Self.decodeMetadata(row.text(9))
+        )
+    }
+
+    private func compareSearchLabels(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        lhs.compare(
+            rhs,
+            options: [.caseInsensitive, .diacriticInsensitive],
+            range: nil,
+            locale: .autoupdatingCurrent
+        )
     }
 
     private func updateExistingItem(
@@ -685,6 +894,26 @@ public final class SQLiteStorage: StorageServicing, @unchecked Sendable {
     private static func decodeMetadata(_ text: String?) throws -> [String: String] {
         guard let text else { return [:] }
         return try JSONDecoder().decode([String: String].self, from: Data(text.utf8))
+    }
+}
+
+private final class SQLiteSearchCancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isCancelled = false
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        lock.unlock()
+    }
+
+    func checkCancellation() throws {
+        lock.lock()
+        let cancelled = isCancelled
+        lock.unlock()
+        if cancelled {
+            throw CancellationError()
+        }
     }
 }
 

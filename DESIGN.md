@@ -179,7 +179,7 @@ Content type rendering:
 
 ### Pinboard Bar
 
-- The Clipboard tab, ordered pinboard tabs, and `+` form one centered control group; 16pt outer insets bound the group and 12pt spacing separates controls.
+- The Search icon, Clipboard tab, ordered pinboard tabs, and `+` form one centered control group; 16pt outer insets bound the group and 12pt spacing separates controls.
 - `Clipboard` uses `clock.arrow.circlepath`; ordered pinboard tabs scroll horizontally while the 28 × 28pt `+` button stays fixed beside them.
 - Each pinboard tab uses a 10pt system-palette dot and 13pt medium-weight name. The selected tab adds a 2pt board-color stroke and a 12%-alpha fill, so text and shape identify state without relying on color alone.
 - The palette order is red, orange, yellow, green, mint, teal, cyan, blue, indigo, purple, pink, and brown.
@@ -187,7 +187,13 @@ Content type rendering:
 
 ### Search Bar
 
-- Search is intentionally absent from the Milestone 3 panel. It becomes visible only with functional filtering in Milestone 4; a dead search control is prohibited.
+- The normal pinboard bar places a 16pt icon-only search control immediately left of Clipboard. Clicking it, pressing `⌘F`, or plain printable typing replaces the named controls with a centered, width-constrained search group: the rounded query field followed by a compact Clipboard history icon and one color dot per Pinboard.
+- Typing `@` in the query opens an arrowless floating filter palette 8pt above the search field at exactly the field's width. The palette uses 16pt continuous outer corners, 8pt horizontal and 12pt vertical content insets, 12pt section spacing, and full-width 36pt rows with 10pt corners. Type after `@` to narrow Type, App, Device, Date, and Pinboard rows; keyboard focus and pointer hover use the same neutral selection surface.
+- `↑` / `↓` and `Control-P` / `Control-N` move through vertical choices with wraparound. `Tab` or `Return` applies the focused filter as a removable chip. Multiple values within a category widen results; different categories narrow them.
+- The query field keeps a trailing `×` control visible to exit search. `Esc` dismisses the bottom panel directly, whether search is active or not.
+- The filter button or a second `⌘F` opens the complete grouped palette for multi-select editing. Active rows use an accent-tinted background. Date supports Today, Yesterday, Last Week, Last Month, and an inclusive custom day range.
+- Search is global across Clipboard and pinboards, including pinned items hidden by retention. Compact Clipboard and pinboard controls remain available while searching.
+- Image results retain their visual preview and use VisionKit Live Text selection to highlight OCR terms and complete quoted phrases.
 
 ### Paste Stack Queue
 
@@ -218,6 +224,14 @@ In-panel:
 | ⌘⇧N | Open the anchored Create Pinboard editor |
 | ⌘E | Edit focused text content in place |
 | Delete | Delete the selection, confirming pinned or pinboard content |
+| ⌘F or printable typing | Enter global clipboard search; a second ⌘F opens all filters |
+| @ | Open the grouped filter palette; continue typing to narrow choices |
+| ↑ / ↓ or Control-P / Control-N | Move through vertical filter choices with wraparound |
+| Tab / Return while filters are visible | Apply the keyboard-focused filter |
+| Tab / ↓ without visible filters | Move from the search query to results |
+| ↑ from first result | Return focus to the search query |
+| ⌘G | Show the focused search result in Clipboard, otherwise its first pinboard |
+| Esc while searching | Close suggestions first, then exit search; a later Esc dismisses the panel |
 | Esc | Dismiss panel |
 
 ### Milestone 3 Implementation Notes
@@ -236,6 +250,8 @@ In-panel:
 |-------|---------|
 | Clipboard history has no items | `History is empty` |
 | Selected pinboard has no items | `Pinboard is empty` |
+| Search has no matching items | `Nothing found` |
+| Search storage fails | `Search unavailable` |
 | Capture paused | Banner: `Capture paused.` with resume button |
 
 ## Do's and Don'ts

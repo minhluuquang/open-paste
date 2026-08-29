@@ -46,10 +46,10 @@
 
 ## Milestone 4 — Search & Filters
 
-- [ ] Full-text search across text content (SQLite FTS5)
-- [ ] Search inside images via VisionKit Live Text (`ImageAnalyzer`)
-- [ ] Filter chips: content type, source app, device, date range
-- [ ] Instant search-as-you-type with debouncing
+- [x] Full-text search across text content (SQLite FTS5)
+- [x] Search inside images via VisionKit Live Text (`ImageAnalyzer`)
+- [x] Filter chips: content type, source app, device, date range
+- [x] Instant search-as-you-type with debouncing
 
 ## Milestone 5 — Paste Stack
 

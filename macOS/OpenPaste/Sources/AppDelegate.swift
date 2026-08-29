@@ -1,6 +1,12 @@
 import AppKit
 import OpenPasteCore
 
+private struct CachedSearchResult {
+    let request: ClipboardSearchRequest
+    let revision: UInt64
+    let results: [ClipboardSearchResult]
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: PanelWindowController?
@@ -11,10 +17,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var collectionSelection = ClipboardCollectionSelection.history
     private var pasteTargetApplication: NSRunningApplication?
     private let pasteService = PasteService()
+    private var searchSession: ClipboardSearchSession?
+    private var isSearchActive = false
+    private var preSearchCollection = ClipboardCollectionSelection.history
+    private var preSearchFocusedItemID: UUID?
+    private var currentSearchRequest = ClipboardSearchRequest()
+    private var currentSearchResults: [ClipboardSearchResult] = []
+    private var searchFilterOptions = ClipboardSearchFilterOptions()
+    private var didLogSearchFilterOptionsError = false
+    private var didPresentPanel = false
+    private var searchControlsReadyInterval: PanelPerformanceInterval?
+    private var searchFirstResultsInterval: PanelPerformanceInterval?
+    private var panelRefreshTask: Task<Void, Never>?
+    private var panelRefreshGeneration: UInt64 = 0
+    private var panelReadyInterval: PanelPerformanceInterval?
+    private var collectionSwitchInterval: PanelPerformanceInterval?
+    private var renderedSnapshotRevision: UInt64?
+    private var renderedSnapshotSelection: ClipboardCollectionSelection?
+    private var searchCatalogTask: Task<Void, Never>?
+    private var searchCatalogGeneration: UInt64 = 0
+    private var searchFilterOptionsRevision: UInt64?
+    private var cachedSearchResult: CachedSearchResult?
+    var searchFilterOptionsForTesting: ClipboardSearchFilterOptions {
+        searchFilterOptions
+    }
 
-    init(storage: StorageServicing) {
+    init(
+        storage: StorageServicing,
+        panelController: PanelWindowController? = nil
+    ) {
         super.init()
-        clipboardLibrary = ClipboardLibraryService(storage: storage)
+        self.panelController = panelController
+        panelController?.panelView.delegate = self
+        let clipboardLibrary = ClipboardLibraryService(storage: storage)
+        self.clipboardLibrary = clipboardLibrary
+        let searchSession = ClipboardSearchSession { request in
+            try await clipboardLibrary.search(request)
+        }
+        searchSession.onResults = { [weak self] request, revision, results in
+            self?.applySearchResults(results, for: request, revision: revision)
+        }
+        searchSession.onError = { [weak self] request, revision, error in
+            self?.applySearchError(error, for: request, revision: revision)
+        }
+        self.searchSession = searchSession
+
         var exclusions = AppExclusionList()
         exclusions.add("com.apple.Passwords")
         pipeline = CapturePipeline(
@@ -27,17 +74,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pipeline = self.pipeline
         Task { [weak self] in
             await pipeline?.setInsertHandler {
-                Task { @MainActor in self?.refreshPanelItems() }
+                Task { @MainActor in self?.handleLibraryInvalidation(.history) }
             }
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        let panel = PanelWindowController()
-        panel.panelView.delegate = self
-        panelController = panel
-        refreshPanelItems()
+        if panelController == nil {
+            panelController = PanelWindowController()
+        }
+        panelController?.panelView.delegate = self
         setupStatusBarItem()
         setupMainMenu()
         registerHotKeys()
@@ -153,48 +200,432 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePanel(_ sender: Any?) {
         if panelController?.window?.isVisible == true {
+            cancelPanelRefresh()
             panelController?.dismissPanel()
         } else {
             showPanel(nil)
         }
     }
 
-    private func showPanel(_ sender: Any?) {
+    func showPanel(_ sender: Any?) {
         if let frontmostApplication = NSWorkspace.shared.frontmostApplication,
            frontmostApplication.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             pasteTargetApplication = frontmostApplication
         }
-        panelController?.showPanel()
-        refreshPanelItems()
-    }
-
-    private func refreshPanelItems(reloadLibrary: Bool = true) {
-        guard let clipboardLibrary else { return }
-        if reloadLibrary {
-            clipboardLibrary.reload()
-        }
-        if case .pinboard(let pinboardID) = collectionSelection,
-           !clipboardLibrary.pinboards.contains(where: { $0.id == pinboardID }) {
-            collectionSelection = .history
-        }
-        do {
-            try clipboardLibrary.loadItems(for: collectionSelection)
-        } catch {
-            NSLog("OpenPaste clipboard collection load failed: \(error.localizedDescription)")
-            collectionSelection = .history
-        }
-        panelController?.panelView.update(
-            historyItems: clipboardLibrary.historyItems,
-            pinboards: clipboardLibrary.pinboards,
-            selection: collectionSelection,
-            displayedItems: clipboardLibrary.items(for: collectionSelection)
+        let cacheHit = clipboardLibrary?.cachedSnapshot(for: collectionSelection) != nil
+        panelReadyInterval = PanelPerformance.begin(
+            .panelReady,
+            cold: !didPresentPanel,
+            itemCount: panelController?.panelView.items.count ?? 0,
+            cacheHit: cacheHit,
+            representedCardCount: panelController?.panelView.representedCardCount ?? 0
         )
-        panelController?.maintainFullWidth()
+        _ = renderCachedPanelSnapshot(for: collectionSelection)
+        panelController?.showPanel()
+        if cacheHit {
+            finishPanelTransitionIntervals(cacheHit: true)
+        }
+        refreshPanelSnapshotIfNeeded(for: collectionSelection)
+        didPresentPanel = true
     }
 
-    private func selectCollection(_ selection: ClipboardCollectionSelection) {
+    @discardableResult
+    private func renderCachedPanelSnapshot(
+        for selection: ClipboardCollectionSelection
+    ) -> Bool {
+        guard !isSearchActive, let clipboardLibrary else { return false }
+        guard let snapshot = clipboardLibrary.cachedSnapshot(for: selection) else {
+            panelController?.panelView.showLoading(
+                pinboards: clipboardLibrary.pinboards,
+                selection: selection
+            )
+            renderedSnapshotSelection = nil
+            renderedSnapshotRevision = nil
+            return false
+        }
+        applyPanelSnapshot(snapshot, cacheHit: true)
+        return true
+    }
+
+    private func refreshPanelSnapshotIfNeeded(
+        for selection: ClipboardCollectionSelection
+    ) {
+        guard !isSearchActive, let clipboardLibrary else { return }
+        cancelPanelRefresh()
+        panelRefreshGeneration += 1
+        let generation = panelRefreshGeneration
+        panelRefreshTask = Task { [weak self, clipboardLibrary] in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            do {
+                let snapshot = try await clipboardLibrary.refreshSnapshot(for: selection)
+                try Task.checkCancellation()
+                guard let self,
+                      generation == panelRefreshGeneration,
+                      collectionSelection == selection,
+                      snapshot.selection == selection,
+                      snapshot.revision == clipboardLibrary.revision,
+                      !isSearchActive else { return }
+                applyPanelSnapshot(snapshot, cacheHit: false)
+                if generation == panelRefreshGeneration {
+                    panelRefreshTask = nil
+                }
+            } catch is CancellationError {
+                return
+            } catch ClipboardLibraryRefreshError.stale {
+                return
+            } catch {
+                guard let self,
+                      generation == panelRefreshGeneration,
+                      collectionSelection == selection,
+                      !isSearchActive else { return }
+                NSLog("OpenPaste clipboard collection load failed: \(error.localizedDescription)")
+                if clipboardLibrary.cachedSnapshot(for: selection) == nil {
+                    panelController?.panelView.showUnavailable(
+                        pinboards: clipboardLibrary.pinboards,
+                        selection: selection
+                    )
+                    finishPanelTransitionIntervals(cacheHit: false)
+                }
+                panelRefreshTask = nil
+            }
+        }
+    }
+    func waitForPanelRefresh() async {
+        await panelRefreshTask?.value
+    }
+
+    private func applyPanelSnapshot(
+        _ snapshot: ClipboardLibrarySnapshot,
+        cacheHit: Bool
+    ) {
+        if case .pinboard(let pinboardID) = snapshot.selection,
+           !snapshot.pinboards.contains(where: { $0.id == pinboardID }) {
+            collectionSelection = .history
+            renderedSnapshotSelection = nil
+            _ = renderCachedPanelSnapshot(for: .history)
+            refreshPanelSnapshotIfNeeded(for: .history)
+            return
+        }
+        if renderedSnapshotSelection != snapshot.selection
+            || renderedSnapshotRevision != snapshot.revision
+            || panelController?.panelView.contentState != .content {
+            panelController?.panelView.update(
+                pinboards: snapshot.pinboards,
+                selection: snapshot.selection,
+                displayedItems: snapshot.displayedItems,
+                changedItemIDs: snapshot.changedItemIDs
+            )
+            panelController?.maintainFullWidth()
+            renderedSnapshotSelection = snapshot.selection
+            renderedSnapshotRevision = snapshot.revision
+        }
+        finishPanelTransitionIntervals(cacheHit: cacheHit)
+    }
+
+    private func finishPanelTransitionIntervals(cacheHit: Bool) {
+        let panelView = panelController?.panelView
+        if let interval = panelReadyInterval {
+            PanelPerformance.end(
+                interval,
+                itemCount: panelView?.items.count ?? 0,
+                cacheHit: cacheHit,
+                representedCardCount: panelView?.representedCardCount ?? 0
+            )
+            panelReadyInterval = nil
+        }
+        if let interval = collectionSwitchInterval {
+            PanelPerformance.end(
+                interval,
+                itemCount: panelView?.items.count ?? 0,
+                cacheHit: cacheHit,
+                representedCardCount: panelView?.representedCardCount ?? 0
+            )
+            collectionSwitchInterval = nil
+        }
+    }
+
+    private func cancelPanelRefresh() {
+        panelRefreshGeneration += 1
+        panelRefreshTask?.cancel()
+        panelRefreshTask = nil
+    }
+
+    func handleLibraryInvalidation(_ invalidation: ClipboardLibraryInvalidation) {
+        guard let clipboardLibrary else { return }
+        clipboardLibrary.invalidate(invalidation)
+        guard panelController?.window?.isVisible == true else { return }
+        if isSearchActive {
+            refreshActiveSearchCatalogAndResults()
+        } else {
+            refreshPanelSnapshotIfNeeded(for: collectionSelection)
+        }
+    }
+
+    private func refreshVisiblePanelAfterMutation() {
+        guard panelController?.window?.isVisible == true else { return }
+        if isSearchActive {
+            refreshActiveSearchCatalogAndResults()
+        } else {
+            _ = renderCachedPanelSnapshot(for: collectionSelection)
+            refreshPanelSnapshotIfNeeded(for: collectionSelection)
+        }
+    }
+
+    private func refreshActiveSearchCatalogAndResults(
+        mode: ClipboardSearchSession.SubmissionMode = .forced
+    ) {
+        guard isSearchActive, let clipboardLibrary else { return }
+        let revision = clipboardLibrary.revision
+        panelController?.panelView.updateSearchControls(
+            filterOptions: searchFilterOptions,
+            pinboards: clipboardLibrary.pinboards,
+            request: currentSearchRequest
+        )
+        finishSearchControlsReady(
+            cacheHit: searchFilterOptionsRevision == revision
+        )
+        submitCurrentSearch(mode: mode)
+
+        searchCatalogGeneration += 1
+        let generation = searchCatalogGeneration
+        searchCatalogTask?.cancel()
+        guard searchFilterOptionsRevision != revision else { return }
+        searchCatalogTask = Task { [weak self, clipboardLibrary] in
+            do {
+                let options = try await clipboardLibrary.fetchSearchFilterOptions()
+                try Task.checkCancellation()
+                guard let self,
+                      isSearchActive,
+                      generation == searchCatalogGeneration,
+                      revision == clipboardLibrary.revision else { return }
+                didLogSearchFilterOptionsError = false
+                searchFilterOptions = options
+                searchFilterOptionsRevision = revision
+                let requestBeforeReconciliation = currentSearchRequest
+                reconcileSearchFilters(
+                    with: options,
+                    pinboards: clipboardLibrary.pinboards
+                )
+                panelController?.panelView.updateSearchControls(
+                    filterOptions: options,
+                    pinboards: clipboardLibrary.pinboards,
+                    request: currentSearchRequest
+                )
+                if requestBeforeReconciliation != currentSearchRequest {
+                    submitCurrentSearch(mode: .forced)
+                }
+                searchCatalogTask = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self,
+                      isSearchActive,
+                      generation == searchCatalogGeneration else { return }
+                if !didLogSearchFilterOptionsError {
+                    NSLog("OpenPaste search filter options load failed: \(error.localizedDescription)")
+                    didLogSearchFilterOptionsError = true
+                }
+                searchCatalogTask = nil
+            }
+        }
+    }
+
+    private func reconcileSearchFilters(
+        with options: ClipboardSearchFilterOptions,
+        pinboards: [Pinboard]
+    ) {
+        let validAppIDs = Set(options.sourceApps.map(\.bundleID))
+        let validDeviceIDs = Set(options.deviceIDs)
+        let validPinboardIDs = Set(pinboards.map(\.id))
+        currentSearchRequest.filters.sourceAppBundleIDs.formIntersection(validAppIDs)
+        currentSearchRequest.filters.deviceIDs.formIntersection(validDeviceIDs)
+        currentSearchRequest.filters.pinboardIDs.formIntersection(validPinboardIDs)
+    }
+
+    private func submitCurrentSearch(mode: ClipboardSearchSession.SubmissionMode) {
+        guard let revision = clipboardLibrary?.revision else { return }
+        if mode != .forced,
+           let cachedSearchResult,
+           cachedSearchResult.request == currentSearchRequest,
+           cachedSearchResult.revision == revision {
+            applySearchResults(
+                cachedSearchResult.results,
+                for: currentSearchRequest,
+                revision: revision,
+                cacheHit: true
+            )
+            return
+        }
+        searchSession?.submit(
+            currentSearchRequest,
+            revision: revision,
+            mode: mode
+        )
+    }
+
+    private func finishSearchControlsReady(cacheHit: Bool) {
+        guard let interval = searchControlsReadyInterval else { return }
+        let panelView = panelController?.panelView
+        PanelPerformance.end(
+            interval,
+            itemCount: currentSearchResults.count,
+            cacheHit: cacheHit,
+            representedCardCount: panelView?.representedCardCount ?? 0
+        )
+        searchControlsReadyInterval = nil
+    }
+
+    private func applySearchResults(
+        _ results: [ClipboardSearchResult],
+        for request: ClipboardSearchRequest,
+        revision: UInt64,
+        cacheHit: Bool = false
+    ) {
+        guard isSearchActive,
+              request == currentSearchRequest,
+              revision == clipboardLibrary?.revision else { return }
+        currentSearchResults = results
+        cachedSearchResult = CachedSearchResult(
+            request: request,
+            revision: revision,
+            results: results
+        )
+        panelController?.panelView.updateSearchResults(results, request: request)
+        if let interval = searchFirstResultsInterval {
+            let panelView = panelController?.panelView
+            PanelPerformance.end(
+                interval,
+                itemCount: results.count,
+                cacheHit: cacheHit,
+                representedCardCount: panelView?.representedCardCount ?? 0
+            )
+            searchFirstResultsInterval = nil
+        }
+    }
+
+    private func applySearchError(
+        _ error: any Error,
+        for request: ClipboardSearchRequest,
+        revision: UInt64
+    ) {
+        guard isSearchActive,
+              request == currentSearchRequest,
+              revision == clipboardLibrary?.revision,
+              let clipboardLibrary else { return }
+        NSLog("OpenPaste search failed: \(error.localizedDescription)")
+        currentSearchResults = []
+        panelController?.panelView.showSearchUnavailable(
+            request: request,
+            filterOptions: searchFilterOptions,
+            pinboards: clipboardLibrary.pinboards
+        )
+        if let interval = searchFirstResultsInterval {
+            PanelPerformance.end(
+                interval,
+                itemCount: 0,
+                cacheHit: false,
+                representedCardCount: 0
+            )
+            searchFirstResultsInterval = nil
+        }
+    }
+
+    func waitForSearchRefresh() async {
+        await searchCatalogTask?.value
+        await searchSession?.waitForCompletion()
+    }
+
+    private func endSearch(
+        selecting selection: ClipboardCollectionSelection?,
+        reveal itemID: UUID? = nil
+    ) {
+        let searchExitInterval = PanelPerformance.begin(
+            .searchExit,
+            cold: false,
+            cacheHit: clipboardLibrary?.cachedSnapshot(for: selection ?? preSearchCollection) != nil
+        )
+        let destination = selection ?? preSearchCollection
+        let restoredFocusedID = selection == nil ? preSearchFocusedItemID : nil
+        searchSession?.cancel()
+        searchCatalogGeneration += 1
+        searchCatalogTask?.cancel()
+        searchCatalogTask = nil
+        isSearchActive = false
+        currentSearchResults = []
+        panelController?.panelView.endSearch()
+        collectionSelection = destination
+        renderedSnapshotSelection = nil
+        let cacheHit = renderCachedPanelSnapshot(for: destination)
+        if clipboardLibrary?.requiresRefresh(for: destination) == true {
+            refreshPanelSnapshotIfNeeded(for: destination)
+        }
+        if let itemID {
+            panelController?.panelView.select(itemID: itemID)
+        } else if let restoredFocusedID {
+            panelController?.panelView.select(itemID: restoredFocusedID)
+        }
+        let panelView = panelController?.panelView
+        PanelPerformance.end(
+            searchExitInterval,
+            itemCount: panelView?.items.count ?? 0,
+            cacheHit: cacheHit,
+            representedCardCount: panelView?.representedCardCount ?? 0
+        )
+    }
+
+    private func showSearchItem(_ itemID: UUID, in location: ClipboardSearchLocation) {
+        guard isSearchActive, let clipboardLibrary else { return }
+        let destination: ClipboardCollectionSelection
+        switch location {
+        case .history:
+            destination = .history
+        case .pinboard(let pinboardID):
+            destination = .pinboard(pinboardID)
+        }
+        if let snapshot = clipboardLibrary.cachedSnapshot(for: destination),
+           !clipboardLibrary.requiresRefresh(for: destination),
+           snapshot.displayedItems.contains(where: { $0.id == itemID }) {
+            endSearch(selecting: destination, reveal: itemID)
+            return
+        }
+        cancelPanelRefresh()
+        panelRefreshGeneration += 1
+        let generation = panelRefreshGeneration
+        panelRefreshTask = Task { [weak self, clipboardLibrary] in
+            do {
+                let snapshot = try await clipboardLibrary.refreshSnapshot(for: destination)
+                guard let self,
+                      !Task.isCancelled,
+                      generation == panelRefreshGeneration,
+                      isSearchActive,
+                      snapshot.revision == clipboardLibrary.revision,
+                      snapshot.pinboards.contains(where: {
+                          guard case .pinboard(let pinboardID) = destination else { return true }
+                          return $0.id == pinboardID
+                      }),
+                      snapshot.displayedItems.contains(where: { $0.id == itemID }) else { return }
+                endSearch(selecting: destination, reveal: itemID)
+            } catch {
+                guard let self, generation == panelRefreshGeneration else { return }
+                NSLog("OpenPaste search destination load failed: \(error.localizedDescription)")
+                refreshVisiblePanelAfterMutation()
+            }
+        }
+    }
+
+    func selectCollection(_ selection: ClipboardCollectionSelection) {
+        collectionSwitchInterval = PanelPerformance.begin(
+            .collectionSwitch,
+            cold: clipboardLibrary?.cachedSnapshot(for: selection) == nil,
+            cacheHit: false
+        )
         collectionSelection = selection
-        refreshPanelItems(reloadLibrary: false)
+        let cacheHit = renderCachedPanelSnapshot(for: selection)
+        if cacheHit {
+            finishPanelTransitionIntervals(cacheHit: true)
+        }
+        refreshPanelSnapshotIfNeeded(for: selection)
     }
 
     private func activate(item: ClipboardItem, asPlainText: Bool) {
@@ -212,7 +643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 try pasteService.stage(item, asPlainText: asPlainText)
                 try clipboardLibrary?.touch(item)
-                refreshPanelItems(reloadLibrary: false)
+                cancelPanelRefresh()
                 NSApp.hide(nil)
                 if let targetApplication, targetProcessID != nil {
                     _ = targetApplication.activate()
@@ -247,7 +678,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate: ClipboardPanelViewDelegate {
     func clipboardPanelView(_ view: ClipboardPanelView, didFocus item: ClipboardItem) {}
 
+    func clipboardPanelViewDidBeginSearch(_ view: ClipboardPanelView) {
+        guard !isSearchActive else { return }
+        isSearchActive = true
+        preSearchCollection = collectionSelection
+        preSearchFocusedItemID = view.focusedItemID
+        currentSearchRequest = ClipboardSearchRequest()
+        currentSearchResults = []
+        searchControlsReadyInterval = PanelPerformance.begin(
+            .searchControlsReady,
+            cold: true,
+            cacheHit: false
+        )
+        searchFirstResultsInterval = PanelPerformance.begin(
+            .searchFirstResults,
+            cold: true,
+            cacheHit: false
+        )
+        cancelPanelRefresh()
+        refreshActiveSearchCatalogAndResults(mode: .immediate)
+    }
+
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        didChangeSearch request: ClipboardSearchRequest
+    ) {
+        guard isSearchActive else { return }
+        currentSearchRequest = request
+        submitCurrentSearch(mode: .debounced)
+    }
+
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        didEndSearchSelecting collection: ClipboardCollectionSelection?
+    ) {
+        guard isSearchActive else { return }
+        endSearch(selecting: collection)
+    }
+
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        didRequestShow itemID: UUID,
+        in location: ClipboardSearchLocation
+    ) {
+        showSearchItem(itemID, in: location)
+    }
+
     func clipboardPanelViewDidRequestDismiss(_ view: ClipboardPanelView) {
+        cancelPanelRefresh()
         panelController?.dismissPanel()
     }
 
@@ -261,7 +739,7 @@ extension AppDelegate: ClipboardPanelViewDelegate {
 
     func clipboardPanelView(_ view: ClipboardPanelView, didDeleteItems itemIDs: [UUID]) throws {
         try clipboardLibrary?.deleteItems(itemIDs)
-        refreshPanelItems(reloadLibrary: false)
+        refreshVisiblePanelAfterMutation()
     }
 
     func clipboardPanelView(_ view: ClipboardPanelView, didQuickSelect item: ClipboardItem) {
@@ -270,7 +748,7 @@ extension AppDelegate: ClipboardPanelViewDelegate {
 
     func clipboardPanelView(_ view: ClipboardPanelView, didCommitEdited item: ClipboardItem) throws {
         try clipboardLibrary?.update(item)
-        refreshPanelItems(reloadLibrary: false)
+        refreshVisiblePanelAfterMutation()
     }
 
     func clipboardPanelView(_ view: ClipboardPanelView, didSelect collection: ClipboardCollectionSelection) {
@@ -300,7 +778,6 @@ extension AppDelegate: ClipboardPanelViewDelegate {
                 containing: itemIDs
             )
             collectionSelection = .pinboard(pinboard.id)
-            try clipboardLibrary.loadItems(for: collectionSelection)
             result = pinboard
         case .update(let id, let name, let colorIndex):
             try clipboardLibrary.updatePinboard(id: id, name: name, colorIndex: colorIndex)
@@ -319,7 +796,7 @@ extension AppDelegate: ClipboardPanelViewDelegate {
             try clipboardLibrary.unpinItems(itemIDs)
             result = nil
         }
-        refreshPanelItems(reloadLibrary: false)
+        refreshVisiblePanelAfterMutation()
         return result
     }
 }

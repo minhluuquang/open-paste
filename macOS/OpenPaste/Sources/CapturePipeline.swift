@@ -5,6 +5,7 @@ actor CapturePipeline {
     private let captureService: ClipboardCapturing
     private let exclusions: AppExclusionList
     private let storage: StorageServicing
+    private let imageTextRecognizer: any ImageTextRecognizing
     private let retentionEngine: RetentionManaging
     private var retentionPolicy = RetentionPolicy.unlimited
     private(set) var isPaused = false
@@ -15,12 +16,14 @@ actor CapturePipeline {
         captureService: ClipboardCapturing,
         exclusions: AppExclusionList,
         storage: StorageServicing,
-        retentionEngine: RetentionManaging = RetentionEngine()
+        retentionEngine: RetentionManaging = RetentionEngine(),
+        imageTextRecognizer: any ImageTextRecognizing = VisionKitImageTextRecognizer()
     ) {
         self.captureService = captureService
         self.exclusions = exclusions
         self.storage = storage
         self.retentionEngine = retentionEngine
+        self.imageTextRecognizer = imageTextRecognizer
     }
 
     func setInsertHandler(_ handler: (@Sendable () -> Void)?) {
@@ -60,25 +63,42 @@ actor CapturePipeline {
     func processPasteboardChange() async {
         guard !isPaused else { return }
         if pendingSuppressedCaptures > 0 {
-            _ = await captureService.captureItem()
+            _ = captureService.captureItem()
             pendingSuppressedCaptures -= 1
             return
         }
-        guard let item = await captureService.captureItem() else { return }
+        guard let item = captureService.captureItem() else { return }
         await insert(item)
     }
 
     func insert(_ item: ClipboardItem) async {
         guard !exclusions.isExcluded(item.sourceAppBundleID) else { return }
 
+        let persistedID: UUID
         do {
-            try storage.insert(item)
+            persistedID = try storage.insert(item)
             let historyItems = try storage.fetchHistoryItems()
             let expiredIDs = retentionEngine.itemIDsToExpire(policy: retentionPolicy, on: historyItems)
             try storage.expireHistoryItems(ids: expiredIDs)
             onInsert?()
         } catch {
-            NSLog("OpenPaste capture pipeline failed: \(error.localizedDescription)")
+            NSLog("OpenPaste capture persistence failed: \(error.localizedDescription)")
+            return
+        }
+
+        guard item.contentType == .image else { return }
+        do {
+            let transcript = try await imageTextRecognizer.recognizeText(in: item.contentData)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let transcript, !transcript.isEmpty else { return }
+            if try storage.updateSearchText(transcript, forItemID: persistedID) {
+                onInsert?()
+            }
+        } catch {
+            NSLog(
+                "OpenPaste image text recognition failed for item \(persistedID.uuidString): "
+                    + error.localizedDescription
+            )
         }
     }
 }

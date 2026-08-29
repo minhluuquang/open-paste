@@ -76,6 +76,26 @@ struct CaptureServiceTests {
         #expect(try storage.count() == 2)
     }
 
+    @Test func extractsPlainSearchTextFromRichTextPayload() throws {
+        let source = NSAttributedString(
+            string: "Quarterly roadmap",
+            attributes: [.font: NSFont.boldSystemFont(ofSize: 14)]
+        )
+        let rtfData = try source.data(
+            from: NSRange(location: 0, length: source.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+        )
+
+        let item = SystemCaptureService.makeItem(
+            from: .richText(rtfData),
+            deviceID: "test"
+        )
+
+        #expect(item?.contentType == .richText)
+        #expect(item?.contentData == rtfData)
+        #expect(item?.searchText == "Quarterly roadmap")
+    }
+
     @Test func capturesImageContent() {
         let image = NSImage(size: NSSize(width: 4, height: 4))
         image.lockFocus()

@@ -10,6 +10,12 @@ enum ClipboardPanelPinboardAction {
     case moveItems(itemIDs: [UUID], pinboardID: UUID, index: Int?)
     case unpinItems(itemIDs: [UUID])
 }
+enum ClipboardPanelContentState: Equatable {
+    case loading
+    case content
+    case unavailable
+}
+
 
 @MainActor
 protocol ClipboardPanelViewDelegate: AnyObject {
@@ -21,6 +27,20 @@ protocol ClipboardPanelViewDelegate: AnyObject {
     func clipboardPanelView(_ view: ClipboardPanelView, didCommitEdited item: ClipboardItem) throws
     func clipboardPanelView(_ view: ClipboardPanelView, didSelect collection: ClipboardCollectionSelection)
     func clipboardPanelView(_ view: ClipboardPanelView, didRequestCollectionCycle offset: Int)
+    func clipboardPanelViewDidBeginSearch(_ view: ClipboardPanelView)
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        didChangeSearch request: ClipboardSearchRequest
+    )
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        didEndSearchSelecting collection: ClipboardCollectionSelection?
+    )
+    func clipboardPanelView(
+        _ view: ClipboardPanelView,
+        didRequestShow itemID: UUID,
+        in location: ClipboardSearchLocation
+    )
     func clipboardPanelView(
         _ view: ClipboardPanelView,
         perform action: ClipboardPanelPinboardAction
@@ -36,13 +56,25 @@ final class ClipboardPanelView: NSView {
     private(set) var collectionSelection = ClipboardCollectionSelection.history
     private(set) var focusedItemID: UUID?
     private(set) var selectedItemIDs: [UUID] = []
+    private(set) var isSearching = false
+    private(set) var searchResultsByItemID: [UUID: ClipboardSearchResult] = [:]
+    private(set) var contentState = ClipboardPanelContentState.loading
+    private var searchLocationByMenuItem: [ObjectIdentifier: ClipboardSearchLocation] = [:]
+    private let imageSearchHighlightCache = ImageSearchHighlightCache()
+    private var searchDisplayGeneration = 0
+    private var searchQuery = ""
+    private var imageHighlightQuery = ImageSearchHighlightRanges.parseQuery("")
+    private var displayGeneration: UInt64 = 0
+    private var presentationsByItemID: [UUID: ClipboardCardPresentation] = [:]
+    private var configurationGenerationByItemID: [UUID: UInt64] = [:]
 
     private let pinboardBar = PinboardBarView()
-    private let stackView = NSStackView()
-    private let documentView = ClipboardShelfDocumentView()
+    private let collectionView = NSCollectionView()
+    private let collectionViewLayout = NSCollectionViewFlowLayout()
     private let scrollView = NSScrollView()
     private let emptyLabel = NSTextField(labelWithString: "History is empty")
-    private var cardViews: [UUID: ClipboardCardView] = [:]
+    private var dataSource: NSCollectionViewDiffableDataSource<Int, UUID>?
+    private var allowsCollectionReordering = false
     private var selectionAnchorID: UUID?
     private var editor: TextCardEditor?
     private var pinboardPopover: NSPopover?
@@ -59,6 +91,36 @@ final class ClipboardPanelView: NSView {
         let selectedIDs = Set(selectedItemIDs)
         return items.filter { selectedIDs.contains($0.id) }
     }
+    var representedCardCount: Int {
+        collectionView.visibleItems().count
+    }
+    var representedCardObjectIDs: [ObjectIdentifier] {
+        collectionView.visibleItems().map { ObjectIdentifier($0) }
+    }
+    var emptyMessage: String {
+        emptyLabel.stringValue
+    }
+    private(set) var snapshotApplicationCount = 0
+    private(set) var explicitLayoutFlushCount = 0
+    var representedCardViewsForTesting: [ClipboardCardView] {
+        visibleCardViews().sorted { lhs, rhs in
+            let leftIndex = lhs.item.flatMap { item in items.firstIndex(where: { $0.id == item.id }) }
+                ?? .max
+            let rightIndex = rhs.item.flatMap { item in items.firstIndex(where: { $0.id == item.id }) }
+                ?? .max
+            return leftIndex < rightIndex
+        }
+    }
+    var representedCardObjectIDsByItemIDForTesting: [UUID: ObjectIdentifier] {
+        Dictionary(uniqueKeysWithValues: visibleCardViews().compactMap { card in
+            card.item.map { ($0.id, ObjectIdentifier(card)) }
+        })
+    }
+    var representedCardGenerationsByItemIDForTesting: [UUID: UInt64] {
+        Dictionary(uniqueKeysWithValues: visibleCardViews().compactMap { card in
+            card.item.map { ($0.id, card.configurationGeneration) }
+        })
+    }
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -70,63 +132,358 @@ final class ClipboardPanelView: NSView {
     required init?(coder: NSCoder) { nil }
 
     func update(
-        historyItems: [ClipboardItem],
         pinboards: [Pinboard],
         selection: ClipboardCollectionSelection,
-        displayedItems: [ClipboardItem]
+        displayedItems: [ClipboardItem],
+        changedItemIDs: Set<UUID> = []
     ) {
+        contentState = .content
         let selectionChanged = collectionSelection != selection
-        let previousFocusedID = focusedItemID
-        let previousSelectedIDs = Set(selectedItemIDs)
         collectionSelection = selection
         self.pinboards = pinboards
-        items = displayedItems
         pinboardBar.update(pinboards: pinboards, selection: selection)
+        searchResultsByItemID.removeAll()
+        applyDisplayedItems(
+            displayedItems,
+            changedItemIDs: changedItemIDs,
+            emptyMessage: selection == .history ? "History is empty" : "Pinboard is empty",
+            allowsReordering: {
+                if case .pinboard = selection { return true }
+                return false
+            }(),
+            scrollToLeading: selectionChanged
+        )
+    }
 
-        for view in stackView.arrangedSubviews {
-            stackView.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        cardViews.removeAll()
-        for item in displayedItems {
-            let card = ClipboardCardView(item: item)
-            card.delegate = self
-            card.translatesAutoresizingMaskIntoConstraints = false
-            card.widthAnchor.constraint(equalToConstant: cardWidth).isActive = true
-            card.heightAnchor.constraint(equalToConstant: cardHeight).isActive = true
-            stackView.addArrangedSubview(card)
-            cardViews[item.id] = card
-            configureAccessibilityActions(for: card, item: item)
-        }
+    func showLoading(
+        pinboards: [Pinboard],
+        selection: ClipboardCollectionSelection
+    ) {
+        contentState = .loading
+        collectionSelection = selection
+        self.pinboards = pinboards
+        pinboardBar.update(pinboards: pinboards, selection: selection)
+        searchResultsByItemID.removeAll()
+        applyDisplayedItems(
+            [],
+            changedItemIDs: [],
+            emptyMessage: "Loading…",
+            allowsReordering: false,
+            scrollToLeading: false
+        )
+    }
 
-        let visibleIDs = Set(displayedItems.map(\.id))
-        selectedItemIDs = displayedItems.map(\.id).filter { previousSelectedIDs.contains($0) }
+    func showUnavailable(
+        pinboards: [Pinboard],
+        selection: ClipboardCollectionSelection
+    ) {
+        contentState = .unavailable
+        collectionSelection = selection
+        self.pinboards = pinboards
+        pinboardBar.update(pinboards: pinboards, selection: selection)
+        searchResultsByItemID.removeAll()
+        applyDisplayedItems(
+            [],
+            changedItemIDs: [],
+            emptyMessage: selection == .history ? "Clipboard unavailable" : "Pinboard unavailable",
+            allowsReordering: false,
+            scrollToLeading: false
+        )
+    }
+
+
+    func beginSearch(initialText: String?) {
+        if isSearching {
+            pinboardBar.showAllFilters()
+            return
+        }
+        isSearching = true
+        searchResultsByItemID.removeAll()
+        delegate?.clipboardPanelViewDidBeginSearch(self)
+        pinboardBar.beginSearch(initialText: initialText)
+    }
+
+    func updateSearch(
+        results: [ClipboardSearchResult],
+        filterOptions: ClipboardSearchFilterOptions,
+        pinboards: [Pinboard],
+        request: ClipboardSearchRequest
+    ) {
+        updateSearchControls(
+            filterOptions: filterOptions,
+            pinboards: pinboards,
+            request: request
+        )
+        updateSearchResults(results, request: request)
+    }
+
+    func updateSearchControls(
+        filterOptions: ClipboardSearchFilterOptions,
+        pinboards: [Pinboard],
+        request: ClipboardSearchRequest
+    ) {
+        isSearching = true
+        self.pinboards = pinboards
+        let firstResponder = window?.firstResponder
+        let selectedRange = (firstResponder as? NSTextView)?.selectedRange()
+        let queryWasFocused = pinboardBar.isSearchQueryFocused
+        pinboardBar.updateSearch(
+            request: request,
+            filterOptions: filterOptions,
+            pinboards: pinboards
+        )
+        if queryWasFocused {
+            pinboardBar.restoreSearchQueryFocus(selectedRange: selectedRange)
+        } else if let firstResponder {
+            window?.makeFirstResponder(firstResponder)
+            if let selectedRange, let textView = firstResponder as? NSTextView {
+                textView.setSelectedRange(selectedRange)
+            }
+        }
+    }
+
+    func updateSearchResults(
+        _ results: [ClipboardSearchResult],
+        request: ClipboardSearchRequest
+    ) {
+        contentState = .content
+        isSearching = true
+        searchQuery = request.query
+        imageHighlightQuery = ImageSearchHighlightRanges.parseQuery(request.query)
+        searchDisplayGeneration += 1
+        searchResultsByItemID = Dictionary(
+            uniqueKeysWithValues: results.map { ($0.item.id, $0) }
+        )
+        let resultItems = results.map(\.item)
+        applyDisplayedItems(
+            resultItems,
+            changedItemIDs: changedClipboardItemIDs(from: items, to: resultItems),
+            emptyMessage: "Nothing found",
+            allowsReordering: false,
+            scrollToLeading: false
+        )
+        configureVisibleImageHighlights()
+    }
+
+    func showSearchUnavailable(
+        request: ClipboardSearchRequest,
+        filterOptions: ClipboardSearchFilterOptions,
+        pinboards: [Pinboard]
+    ) {
+        contentState = .unavailable
+        isSearching = true
+        searchDisplayGeneration += 1
+        searchQuery = request.query
+        imageHighlightQuery = ImageSearchHighlightRanges.parseQuery(request.query)
+        self.pinboards = pinboards
+        searchResultsByItemID.removeAll()
+        pinboardBar.updateSearch(
+            request: request,
+            filterOptions: filterOptions,
+            pinboards: pinboards
+        )
+        applyDisplayedItems(
+            [],
+            changedItemIDs: [],
+            emptyMessage: "Search unavailable",
+            allowsReordering: false,
+            scrollToLeading: false
+        )
+    }
+
+    func endSearch() {
+        searchDisplayGeneration += 1
+        imageSearchHighlightCache.cancel()
+        for card in visibleCardViews() {
+            card.clearImageSearchHighlight()
+        }
+        searchQuery = ""
+        imageHighlightQuery = ImageSearchHighlightRanges.parseQuery("")
+        isSearching = false
+        searchResultsByItemID.removeAll()
+        pinboardBar.endSearch()
+        // Hiding the query field leaves NSPanel as first responder, bypassing
+        // this view's Escape handling.
+        window?.makeFirstResponder(self)
+    }
+
+    func focusSearchQuery() {
+        pinboardBar.focusQuery()
+    }
+
+    private func focusSearchResults() {
+        guard !items.isEmpty else { return }
+        if focusedItemID == nil {
+            focusedItemID = items[0].id
+            selectedItemIDs = [items[0].id]
+            selectionAnchorID = items[0].id
+        }
+        window?.makeFirstResponder(self)
+        refreshSelection(scrollToLeading: false)
+    }
+
+    private func applyDisplayedItems(
+        _ displayedItems: [ClipboardItem],
+        changedItemIDs: Set<UUID>,
+        emptyMessage: String,
+        allowsReordering: Bool,
+        scrollToLeading: Bool
+    ) {
+        let currentIdentifiers = dataSource?.snapshot().itemIdentifiers ?? []
+        let newIdentifiers = displayedItems.map(\.id)
+        let noOp = currentIdentifiers == newIdentifiers && changedItemIDs.isEmpty
+        if noOp {
+            items = displayedItems
+            allowsCollectionReordering = allowsReordering
+            emptyLabel.stringValue = emptyMessage
+            emptyLabel.isHidden = !displayedItems.isEmpty
+            scrollView.isHidden = displayedItems.isEmpty
+            refreshSelection(scrollToLeading: scrollToLeading)
+            return
+        }
+        let snapshotApplyInterval = PanelPerformance.begin(
+            .snapshotApply,
+            cold: currentIdentifiers.isEmpty,
+            itemCount: displayedItems.count,
+            cacheHit: currentIdentifiers == newIdentifiers,
+            representedCardCount: representedCardCount
+        )
+        snapshotApplicationCount += 1
+        let previousFocusedID = focusedItemID
+        let previousSelectedIDs = Set(selectedItemIDs)
+        let previousItemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        let newItemsByID = Dictionary(uniqueKeysWithValues: displayedItems.map { ($0.id, $0) })
+        let presentationChangedItemIDs = Set(changedItemIDs.filter { itemID in
+            guard let previousItem = previousItemsByID[itemID],
+                  let newItem = newItemsByID[itemID] else {
+                return true
+            }
+            return cardPresentationChanged(from: previousItem, to: newItem)
+        })
+        items = displayedItems
+        allowsCollectionReordering = allowsReordering
+        displayGeneration += 1
+        let retainedIDs = Set(newIdentifiers)
+        presentationsByItemID = presentationsByItemID.filter {
+            retainedIDs.contains($0.key) && !presentationChangedItemIDs.contains($0.key)
+        }
+        configurationGenerationByItemID = configurationGenerationByItemID.filter {
+            retainedIDs.contains($0.key) && !presentationChangedItemIDs.contains($0.key)
+        }
+        ClipboardImageThumbnailCache.shared.invalidate(itemIDs: presentationChangedItemIDs)
+        for itemID in presentationChangedItemIDs {
+            imageSearchHighlightCache.invalidate(itemID: itemID)
+        }
+        updateVisibleCards(
+            changedItemIDs: changedItemIDs,
+            presentationChangedItemIDs: presentationChangedItemIDs,
+            itemsByID: newItemsByID
+        )
+
+        let visibleIDs = Set(newIdentifiers)
+        selectedItemIDs = newIdentifiers.filter { previousSelectedIDs.contains($0) }
         focusedItemID = previousFocusedID.flatMap { visibleIDs.contains($0) ? $0 : nil }
-        if focusedItemID == nil, let firstID = displayedItems.first?.id {
+        if focusedItemID == nil, let firstID = newIdentifiers.first {
             focusedItemID = firstID
             selectedItemIDs = [firstID]
             selectionAnchorID = firstID
         } else if selectedItemIDs.isEmpty, let focusedItemID {
             selectedItemIDs = [focusedItemID]
         }
-        if selectionChanged, let focusedItemID {
-            selectionAnchorID = focusedItemID
-        }
 
-        emptyLabel.stringValue = selection == .history ? "History is empty" : "Pinboard is empty"
+        emptyLabel.stringValue = emptyMessage
         emptyLabel.isHidden = !displayedItems.isEmpty
         scrollView.isHidden = displayedItems.isEmpty
-        documentView.visibleItemIDs = displayedItems.map(\.id)
-        documentView.isReorderingEnabled = {
-            if case .pinboard = selection { return true }
-            return false
-        }()
-        refreshSelection(scrollToLeading: selectionChanged)
+        if currentIdentifiers == newIdentifiers {
+            refreshSelection(scrollToLeading: scrollToLeading)
+            configureVisibleImageHighlights()
+            PanelPerformance.end(
+                snapshotApplyInterval,
+                itemCount: displayedItems.count,
+                cacheHit: true,
+                representedCardCount: representedCardCount
+            )
+            return
+        }
+        var snapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
+        snapshot.appendSections([0])
+        snapshot.appendItems(newIdentifiers)
+        dataSource?.apply(snapshot, animatingDifferences: false) { [weak self] in
+            guard let self else { return }
+            refreshSelection(scrollToLeading: scrollToLeading)
+            configureVisibleImageHighlights()
+            PanelPerformance.end(
+                snapshotApplyInterval,
+                itemCount: displayedItems.count,
+                cacheHit: currentIdentifiers == newIdentifiers,
+                representedCardCount: representedCardCount
+            )
+        }
     }
 
-    override func layout() {
-        super.layout()
-        updateDocumentSize()
+    private func cardPresentationChanged(
+        from previousItem: ClipboardItem,
+        to newItem: ClipboardItem
+    ) -> Bool {
+        previousItem.contentType != newItem.contentType
+            || previousItem.contentData != newItem.contentData
+            || previousItem.sourceAppBundleID != newItem.sourceAppBundleID
+            || previousItem.sourceAppName != newItem.sourceAppName
+            || previousItem.createdAt != newItem.createdAt
+    }
+
+    private func updateVisibleCards(
+        changedItemIDs: Set<UUID>,
+        presentationChangedItemIDs: Set<UUID>,
+        itemsByID: [UUID: ClipboardItem]
+    ) {
+        for case let collectionItem as ClipboardCardCollectionViewItem
+            in collectionView.visibleItems() {
+            guard let representedItemID = collectionItem.cardView.item?.id,
+                  changedItemIDs.contains(representedItemID),
+                  let item = itemsByID[representedItemID] else {
+                continue
+            }
+            if presentationChangedItemIDs.contains(representedItemID) {
+                configure(collectionItem, with: item)
+            } else {
+                collectionItem.cardView.updateRepresentedItem(item)
+            }
+        }
+    }
+
+    private func configure(
+        _ collectionItem: ClipboardCardCollectionViewItem,
+        with item: ClipboardItem
+    ) {
+        let itemID = item.id
+        let presentation = presentationsByItemID[itemID]
+            ?? CardContentPresenter().presentation(for: item)
+        presentationsByItemID[itemID] = presentation
+        let generation = configurationGenerationByItemID[itemID] ?? displayGeneration
+        configurationGenerationByItemID[itemID] = generation
+        collectionItem.configure(
+            item: item,
+            presentation: presentation,
+            generation: generation,
+            delegate: self
+        )
+        collectionItem.cardView.isSelected = selectedItemIDs.contains(itemID)
+        if let itemIndex = items.firstIndex(where: { $0.id == itemID }),
+           let focusedIndex = focusedItemID.flatMap({ focusedID in
+               items.firstIndex(where: { $0.id == focusedID })
+           }) {
+            collectionItem.cardView.isNeighbor = abs(itemIndex - focusedIndex) == 1
+        } else {
+            collectionItem.cardView.isNeighbor = false
+        }
+        configureAccessibilityActions(for: collectionItem.cardView, item: item)
+        configureImageHighlightIfNeeded(for: collectionItem.cardView)
+    }
+
+    func layoutCollectionViewForTesting() {
+        layoutSubtreeIfNeeded()
+        collectionView.layoutSubtreeIfNeeded()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -137,16 +494,47 @@ final class ClipboardPanelView: NSView {
         return super.hitTest(point)
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard modifiers.contains(.command),
+              let character = event.charactersIgnoringModifiers?.lowercased() else {
+            return super.performKeyEquivalent(with: event)
+        }
+        switch character {
+        case "f":
+            handleCommandF()
+            return true
+        case "g" where isSearching:
+            showFocusedSearchResult()
+            return true
+        default:
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if modifiers.contains(.command), event.keyCode == 123 || event.keyCode == 124 {
+        if modifiers.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "f" {
+            handleCommandF()
+            return
+        }
+        if isSearching,
+           modifiers.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "g" {
+            showFocusedSearchResult()
+            return
+        }
+        if !isSearching,
+           modifiers.contains(.command),
+           event.keyCode == 123 || event.keyCode == 124 {
             delegate?.clipboardPanelView(
                 self,
                 didRequestCollectionCycle: event.keyCode == 123 ? -1 : 1
             )
             return
         }
-        if modifiers.contains([.command, .shift]), event.keyCode == 45 {
+        if !isSearching, modifiers.contains([.command, .shift]), event.keyCode == 45 {
             presentCreatePinboard(containing: [], relativeTo: pinboardBar.creationAnchorView)
             return
         }
@@ -156,6 +544,12 @@ final class ClipboardPanelView: NSView {
             return
         }
 
+        if isSearching,
+           VerticalNavigationKeyCommand(keyEvent: event) == .previous,
+           focusedItemID == items.first?.id {
+            focusSearchQuery()
+            return
+        }
         switch event.keyCode {
         case 53:
             delegate?.clipboardPanelViewDidRequestDismiss(self)
@@ -163,6 +557,10 @@ final class ClipboardPanelView: NSView {
             moveFocus(-1, extendingSelection: modifiers.contains(.shift))
         case 124:
             moveFocus(1, extendingSelection: modifiers.contains(.shift))
+        case 126 where isSearching && focusedItemID == items.first?.id:
+            focusSearchQuery()
+        case 48 where isSearching:
+            focusSearchQuery()
         case 49:
             let ignoredModifiers: NSEvent.ModifierFlags = [.numericPad, .function]
             if modifiers.subtracting(ignoredModifiers).isEmpty {
@@ -188,8 +586,35 @@ final class ClipboardPanelView: NSView {
                 delegate?.clipboardPanelView(self, didQuickSelect: items[number - 1])
                 return
             }
+            if !isSearching, let initialText = printableSearchText(from: event, modifiers: modifiers) {
+                beginSearch(initialText: initialText)
+                return
+            }
             super.keyDown(with: event)
         }
+    }
+
+    private func handleCommandF() {
+        if isSearching {
+            pinboardBar.showAllFilters()
+        } else {
+            beginSearch(initialText: nil)
+        }
+    }
+
+    private func printableSearchText(
+        from event: NSEvent,
+        modifiers: NSEvent.ModifierFlags
+    ) -> String? {
+        guard modifiers.intersection([.command, .control, .option]).isEmpty,
+              let characters = event.characters,
+              !characters.isEmpty,
+              characters.unicodeScalars.allSatisfy({
+                  !CharacterSet.controlCharacters.contains($0)
+              }) else {
+            return nil
+        }
+        return characters
     }
 
     func moveSelection(_ offset: Int) {
@@ -207,18 +632,36 @@ final class ClipboardPanelView: NSView {
     func beginEditing() {
         guard let focusedItem,
               focusedItem.contentType == .text || focusedItem.contentType == .richText,
-              let card = cardViews[focusedItem.id] else { return }
+              let index = items.firstIndex(where: { $0.id == focusedItem.id }) else { return }
         editor?.removeFromSuperview()
+        collectionView.scrollToItems(
+            at: [IndexPath(item: index, section: 0)],
+            scrollPosition: .nearestHorizontalEdge
+        )
+        collectionView.layoutSubtreeIfNeeded()
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let currentFocusedItem = focusedItemID.flatMap({
+                      focusedID in items.first(where: { $0.id == focusedID })
+                  }),
+                  currentFocusedItem.id == focusedItem.id,
+                  let card = representedCardView(for: focusedItem.id) else { return }
+            installEditor(for: currentFocusedItem, anchoredTo: card)
+        }
+    }
+
+    private func installEditor(for focusedItem: ClipboardItem, anchoredTo card: ClipboardCardView) {
         let cardFrame = card.convert(card.bounds, to: self)
         let textEditor = TextCardEditor(
             frame: cardFrame.insetBy(dx: -4, dy: -4),
-            text: CardContentPresenter().displayTitle(for: focusedItem)
+            text: presentationsByItemID[focusedItem.id]?.title
+                ?? CardContentPresenter().displayTitle(for: focusedItem)
         )
         textEditor.onCancel = { [weak self] in
             guard let self else { return }
-            self.editor?.removeFromSuperview()
-            self.editor = nil
-            self.window?.makeFirstResponder(self)
+            editor?.removeFromSuperview()
+            editor = nil
+            window?.makeFirstResponder(self)
         }
         textEditor.onCommit = { [weak self] newText in
             guard let self, let focusedItem = self.focusedItem else { return }
@@ -235,12 +678,12 @@ final class ClipboardPanelView: NSView {
                 metadata: focusedItem.metadata
             )
             do {
-                try self.delegate?.clipboardPanelView(self, didCommitEdited: updatedItem)
-                self.editor?.removeFromSuperview()
-                self.editor = nil
-                self.window?.makeFirstResponder(self)
+                try delegate?.clipboardPanelView(self, didCommitEdited: updatedItem)
+                editor?.removeFromSuperview()
+                editor = nil
+                window?.makeFirstResponder(self)
             } catch {
-                self.presentOperationError(
+                presentOperationError(
                     title: "Unable to Update Clipboard Item",
                     logPrefix: "OpenPaste clipboard item update failed:",
                     error: error
@@ -252,6 +695,10 @@ final class ClipboardPanelView: NSView {
         window?.makeFirstResponder(textEditor)
     }
 
+    private func representedCardView(for itemID: UUID) -> ClipboardCardView? {
+        visibleCardViews().first { $0.item?.id == itemID }
+    }
+
     private func setup() {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -259,6 +706,26 @@ final class ClipboardPanelView: NSView {
         pinboardBar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(pinboardBar)
         configurePinboardBar()
+
+        collectionViewLayout.scrollDirection = .horizontal
+        collectionViewLayout.itemSize = NSSize(width: cardWidth, height: cardHeight)
+        collectionViewLayout.minimumInteritemSpacing = 12
+        collectionViewLayout.minimumLineSpacing = 12
+        collectionViewLayout.sectionInset = NSEdgeInsets(
+            top: verticalPadding,
+            left: horizontalPadding,
+            bottom: verticalPadding,
+            right: horizontalPadding
+        )
+        collectionView.collectionViewLayout = collectionViewLayout
+        collectionView.isSelectable = false
+        collectionView.backgroundColors = [.clear]
+        collectionView.delegate = self
+        collectionView.register(
+            ClipboardCardCollectionViewItem.self,
+            forItemWithIdentifier: ClipboardCardCollectionViewItem.identifier
+        )
+        collectionView.registerForDraggedTypes([.openPasteClipboardItemID])
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.hasHorizontalScroller = true
@@ -268,21 +735,24 @@ final class ClipboardPanelView: NSView {
         scrollView.scrollerStyle = .overlay
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-        scrollView.documentView = documentView
+        scrollView.documentView = collectionView
         addSubview(scrollView)
-
-        documentView.addSubview(stackView)
-        stackView.orientation = .horizontal
-        stackView.distribution = .fill
-        stackView.spacing = 12
-        stackView.alignment = .centerY
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            stackView.topAnchor.constraint(equalTo: documentView.topAnchor, constant: verticalPadding),
-            stackView.leadingAnchor.constraint(equalTo: documentView.leadingAnchor, constant: horizontalPadding),
-            stackView.trailingAnchor.constraint(equalTo: documentView.trailingAnchor, constant: -horizontalPadding),
-            stackView.bottomAnchor.constraint(equalTo: documentView.bottomAnchor, constant: -verticalPadding),
-        ])
+        dataSource = NSCollectionViewDiffableDataSource<Int, UUID>(
+            collectionView: collectionView
+        ) { [weak self] collectionView, indexPath, itemID in
+            guard let self,
+                  items.indices.contains(indexPath.item),
+                  items[indexPath.item].id == itemID,
+                  let collectionItem = collectionView.makeItem(
+                    withIdentifier: ClipboardCardCollectionViewItem.identifier,
+                    for: indexPath
+                  ) as? ClipboardCardCollectionViewItem else {
+                return NSCollectionViewItem()
+            }
+            let item = items[indexPath.item]
+            configure(collectionItem, with: item)
+            return collectionItem
+        }
 
         emptyLabel.font = .systemFont(ofSize: 14, weight: .medium)
         emptyLabel.textColor = .secondaryLabelColor
@@ -305,12 +775,9 @@ final class ClipboardPanelView: NSView {
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
         ])
 
-        documentView.onMoveItems = { [weak self] itemIDs, index in
-            guard let self, let pinboardID = self.selectedPinboardID else { return false }
-            return self.performPinboardAction(
-                .moveItems(itemIDs: itemIDs, pinboardID: pinboardID, index: index)
-            )
-        }
+        var initialSnapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
+        initialSnapshot.appendSections([0])
+        dataSource?.apply(initialSnapshot, animatingDifferences: false)
     }
 
     private func configurePinboardBar() {
@@ -335,6 +802,24 @@ final class ClipboardPanelView: NSView {
         pinboardBar.onMovePinboard = { [weak self] pinboardID, index in
             self?.performPinboardAction(.movePinboard(id: pinboardID, to: index)) ?? false
         }
+        pinboardBar.onBeginSearch = { [weak self] in
+            self?.beginSearch(initialText: nil)
+        }
+        pinboardBar.onSearchRequestChange = { [weak self] request in
+            guard let self else { return }
+            delegate?.clipboardPanelView(self, didChangeSearch: request)
+        }
+        pinboardBar.onFocusSearchResults = { [weak self] in
+            self?.focusSearchResults()
+        }
+        pinboardBar.onEndSearch = { [weak self] collection in
+            guard let self else { return }
+            delegate?.clipboardPanelView(self, didEndSearchSelecting: collection)
+        }
+        pinboardBar.onRequestDismiss = { [weak self] in
+            guard let self else { return }
+            delegate?.clipboardPanelViewDidRequestDismiss(self)
+        }
     }
 
     private var selectedPinboardID: UUID? {
@@ -342,19 +827,6 @@ final class ClipboardPanelView: NSView {
         return pinboardID
     }
 
-    private func updateDocumentSize() {
-        let cardCount = stackView.arrangedSubviews.count
-        let cardsWidth = CGFloat(cardCount) * cardWidth
-            + CGFloat(max(0, cardCount - 1)) * stackView.spacing
-        let targetWidth = max(scrollView.contentView.bounds.width, cardsWidth + horizontalPadding * 2)
-        let targetHeight = max(scrollView.contentView.bounds.height, cardHeight + verticalPadding * 2)
-        let targetSize = NSSize(width: targetWidth, height: targetHeight)
-        if documentView.frame.size != targetSize {
-            documentView.setFrameSize(targetSize)
-            documentView.layoutSubtreeIfNeeded()
-            stackView.layoutSubtreeIfNeeded()
-        }
-    }
 
     private func moveFocus(_ offset: Int, extendingSelection: Bool) {
         guard !items.isEmpty else { return }
@@ -397,19 +869,26 @@ final class ClipboardPanelView: NSView {
 
     private func refreshSelection(scrollToLeading: Bool) {
         let selectedIDs = Set(selectedItemIDs)
-        for (index, item) in items.enumerated() {
-            cardViews[item.id]?.isSelected = selectedIDs.contains(item.id)
-            let focusedIndex = focusedItemID.flatMap { focusedID in
-                items.firstIndex(where: { $0.id == focusedID })
-            }
-            cardViews[item.id]?.isNeighbor = focusedIndex.map { abs(index - $0) == 1 } ?? false
+        let focusedIndex = focusedItemID.flatMap { focusedID in
+            items.firstIndex(where: { $0.id == focusedID })
         }
-        updateDocumentSize()
-        documentView.layoutSubtreeIfNeeded()
-        if scrollToLeading {
-            scrollView.contentView.scroll(to: .zero)
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-        } else {
+        for collectionItem in collectionView.visibleItems() {
+            guard let collectionItem = collectionItem as? ClipboardCardCollectionViewItem,
+                  let itemID = collectionItem.cardView.item?.id,
+                  let index = items.firstIndex(where: { $0.id == itemID }) else {
+                continue
+            }
+            collectionItem.cardView.isSelected = selectedIDs.contains(itemID)
+            collectionItem.cardView.isNeighbor = focusedIndex.map {
+                abs(index - $0) == 1
+            } ?? false
+        }
+        if scrollToLeading, !items.isEmpty {
+            collectionView.scrollToItems(
+                at: [IndexPath(item: 0, section: 0)],
+                scrollPosition: .leadingEdge
+            )
+        } else if !items.isEmpty {
             scrollFocusedCardIntoView()
         }
         if let focusedItem {
@@ -418,24 +897,54 @@ final class ClipboardPanelView: NSView {
     }
 
     private func scrollFocusedCardIntoView() {
-        guard let focusedItemID, let card = cardViews[focusedItemID] else { return }
-        let cardFrame = card.convert(card.bounds, to: documentView)
-        let visibleBounds = scrollView.contentView.bounds
-        var targetX = visibleBounds.origin.x
-        if cardFrame.minX < visibleBounds.minX {
-            targetX = cardFrame.minX - horizontalPadding
-        } else if cardFrame.maxX > visibleBounds.maxX {
-            targetX = cardFrame.maxX - visibleBounds.width + horizontalPadding
+        guard let focusedItemID,
+              let index = items.firstIndex(where: { $0.id == focusedItemID }),
+              let attributes = collectionView.layoutAttributesForItem(
+                at: IndexPath(item: index, section: 0)
+              ) else { return }
+        guard !collectionView.visibleRect.contains(attributes.frame) else { return }
+        _ = collectionView.scrollToVisible(attributes.frame)
+    }
+
+    private func visibleCardViews() -> [ClipboardCardView] {
+        collectionView.visibleItems().compactMap {
+            ($0 as? ClipboardCardCollectionViewItem)?.cardView
         }
-        let maximumX = max(0, documentView.bounds.width - visibleBounds.width)
-        targetX = min(max(0, targetX), maximumX)
-        scrollView.contentView.scroll(to: NSPoint(x: targetX, y: visibleBounds.origin.y))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func configureVisibleImageHighlights() {
+        for card in visibleCardViews() {
+            configureImageHighlightIfNeeded(for: card)
+        }
+    }
+
+    private func configureImageHighlightIfNeeded(for card: ClipboardCardView) {
+        guard isSearching,
+              let item = card.item,
+              item.contentType == .image else {
+            return
+        }
+        card.configureImageSearchHighlight(
+            query: imageHighlightQuery,
+            cache: imageSearchHighlightCache,
+            generation: searchDisplayGeneration
+        )
     }
 
     private func activateFocusedItem() {
         guard let focusedItem else { return }
         delegate?.clipboardPanelView(self, didActivate: focusedItem)
+    }
+
+    private func showFocusedSearchResult() {
+        guard isSearching,
+              selectedItemIDs.count == 1,
+              let focusedItemID,
+              let result = searchResultsByItemID[focusedItemID] else { return }
+        let location = result.locations.first(where: { $0 == .history })
+            ?? result.locations.first
+        guard let location else { return }
+        delegate?.clipboardPanelView(self, didRequestShow: focusedItemID, in: location)
     }
 
     private func requestPlainText() {
@@ -642,6 +1151,43 @@ final class ClipboardPanelView: NSView {
         }
         let selectedItems = selectedItemsInVisibleOrder
         let menu = NSMenu()
+        if isSearching, let result = searchResultsByItemID[item.id] {
+            searchLocationByMenuItem.removeAll()
+            let showInItem = NSMenuItem(title: "Show in", action: nil, keyEquivalent: "")
+            let showInMenu = NSMenu(title: "Show in")
+            for location in result.locations {
+                let title: String
+                let image: NSImage?
+                switch location {
+                case .history:
+                    title = "Show in Clipboard"
+                    image = NSImage(
+                        systemSymbolName: "clock.arrow.circlepath",
+                        accessibilityDescription: nil
+                    )
+                case .pinboard(let pinboardID):
+                    guard let pinboard = pinboards.first(where: { $0.id == pinboardID }) else {
+                        continue
+                    }
+                    title = pinboard.name
+                    image = PinboardColorPalette.dotImage(colorIndex: pinboard.colorIndex)
+                }
+                let locationItem = NSMenuItem(
+                    title: title,
+                    action: #selector(showSearchLocation(_:)),
+                    keyEquivalent: ""
+                )
+                locationItem.target = self
+                locationItem.image = image
+                searchLocationByMenuItem[ObjectIdentifier(locationItem)] = location
+                showInMenu.addItem(locationItem)
+            }
+            if !showInMenu.items.isEmpty {
+                showInItem.submenu = showInMenu
+                menu.addItem(showInItem)
+                menu.addItem(.separator())
+            }
+        }
         let pinMenuItem = NSMenuItem(title: "Pin", action: nil, keyEquivalent: "")
         let pinMenu = NSMenu(title: "Pin")
         for pinboard in pinboards {
@@ -670,6 +1216,13 @@ final class ClipboardPanelView: NSView {
         return menu
     }
 
+    @objc private func showSearchLocation(_ sender: NSMenuItem) {
+        guard selectedItemIDs.count == 1,
+              let focusedItemID,
+              let location = searchLocationByMenuItem[ObjectIdentifier(sender)] else { return }
+        delegate?.clipboardPanelView(self, didRequestShow: focusedItemID, in: location)
+    }
+
     @objc private func pinSelection(_ sender: NSMenuItem) {
         guard let rawID = sender.representedObject as? String,
               let pinboardID = UUID(uuidString: rawID) else { return }
@@ -679,9 +1232,11 @@ final class ClipboardPanelView: NSView {
     }
 
     @objc private func createPinboardFromSelection(_ sender: NSMenuItem) {
-        let anchor = sender.menu?.supermenu?.items
+        let menuAnchor = sender.menu?.supermenu?.items
             .compactMap { $0.view }
-            .first ?? cardViews[focusedItemID ?? UUID()] ?? pinboardBar
+            .first
+        let cardAnchor = focusedItemID.flatMap { representedCardView(for: $0) }
+        let anchor = menuAnchor ?? cardAnchor ?? pinboardBar
         presentCreatePinboard(
             containing: selectedItemsInVisibleOrder.map(\.id),
             relativeTo: anchor
@@ -745,6 +1300,74 @@ extension ClipboardPanelView: ClipboardCardViewDelegate {
     }
 }
 
+extension ClipboardPanelView: NSCollectionViewDelegate {
+    func collectionView(
+        _ collectionView: NSCollectionView,
+        willDisplay item: NSCollectionViewItem,
+        forRepresentedObjectAt indexPath: IndexPath
+    ) {
+        guard let item = item as? ClipboardCardCollectionViewItem,
+              let itemID = item.cardView.item?.id else { return }
+        let focusedIndex = focusedItemID.flatMap { focusedID in
+            items.firstIndex(where: { $0.id == focusedID })
+        }
+        item.cardView.isSelected = selectedItemIDs.contains(itemID)
+        item.cardView.isNeighbor = focusedIndex.map {
+            abs(indexPath.item - $0) == 1
+        } ?? false
+        configureImageHighlightIfNeeded(for: item.cardView)
+
+    }
+    func normalizedReorderInsertionIndex(
+        moving itemIDs: [UUID],
+        proposedIndex: Int
+    ) -> Int {
+        let movedIDs = Set(itemIDs)
+        let rawInsertionIndex = min(max(proposedIndex, 0), items.count)
+        let removedBeforeInsertion = items.prefix(rawInsertionIndex).count {
+            movedIDs.contains($0.id)
+        }
+        return rawInsertionIndex - removedBeforeInsertion
+    }
+
+    func collectionView(
+        _ collectionView: NSCollectionView,
+        validateDrop draggingInfo: any NSDraggingInfo,
+        proposedIndexPath proposedDropIndexPath: AutoreleasingUnsafeMutablePointer<NSIndexPath>,
+        dropOperation proposedDropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>
+    ) -> NSDragOperation {
+        guard allowsCollectionReordering,
+              !draggedClipboardItemIDs(from: draggingInfo.draggingPasteboard).isEmpty else {
+            return []
+        }
+        proposedDropOperation.pointee = .before
+        return .move
+    }
+
+    func collectionView(
+        _ collectionView: NSCollectionView,
+        acceptDrop draggingInfo: any NSDraggingInfo,
+        indexPath: IndexPath,
+        dropOperation: NSCollectionView.DropOperation
+    ) -> Bool {
+        guard allowsCollectionReordering,
+              let pinboardID = selectedPinboardID else { return false }
+        let itemIDs = draggedClipboardItemIDs(from: draggingInfo.draggingPasteboard)
+        guard !itemIDs.isEmpty else { return false }
+        let insertionIndex = normalizedReorderInsertionIndex(
+            moving: itemIDs,
+            proposedIndex: indexPath.item
+        )
+        return performPinboardAction(
+            .moveItems(
+                itemIDs: itemIDs,
+                pinboardID: pinboardID,
+                index: insertionIndex
+            )
+        )
+    }
+}
+
 private final class SingleItemQuickLookDataSource: NSObject, QLPreviewPanelDataSource {
     private let item: QLPreviewItem
 
@@ -759,77 +1382,6 @@ private final class SingleItemQuickLookDataSource: NSObject, QLPreviewPanelDataS
     }
 }
 
-@MainActor
-private final class ClipboardShelfDocumentView: NSView {
-    var isReorderingEnabled = false
-    var visibleItemIDs: [UUID] = []
-    var onMoveItems: (([UUID], Int) -> Bool)?
-    private var insertionX: CGFloat?
-    private var rawInsertionIndex: Int?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        registerForDraggedTypes([.openPasteClipboardItemID])
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        updateInsertion(for: sender)
-    }
-
-    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        updateInsertion(for: sender)
-    }
-
-    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
-        clearInsertion()
-    }
-
-    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        defer { clearInsertion() }
-        let itemIDs = draggedClipboardItemIDs(from: sender.draggingPasteboard)
-        guard !itemIDs.isEmpty, let rawInsertionIndex else { return false }
-        let movedIDs = Set(itemIDs)
-        let removedBeforeInsertion = visibleItemIDs.prefix(rawInsertionIndex).count(where: { movedIDs.contains($0) })
-        return onMoveItems?(itemIDs, rawInsertionIndex - removedBeforeInsertion) ?? false
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard let insertionX else { return }
-        NSColor.controlAccentColor.setFill()
-        NSBezierPath(
-            rect: NSRect(x: insertionX - 1, y: 8, width: 2, height: max(0, bounds.height - 16))
-        ).fill()
-    }
-
-    private func updateInsertion(for sender: any NSDraggingInfo) -> NSDragOperation {
-        guard isReorderingEnabled,
-              !draggedClipboardItemIDs(from: sender.draggingPasteboard).isEmpty else { return [] }
-        let location = convert(sender.draggingLocation, from: nil)
-        let cardFrames = subviews
-            .compactMap { $0 as? NSStackView }
-            .first?.arrangedSubviews.map(\.frame) ?? []
-        let index = cardFrames.firstIndex(where: { location.x < $0.midX }) ?? cardFrames.count
-        rawInsertionIndex = index
-        if index == 0 {
-            insertionX = cardFrames.first?.minX ?? 16
-        } else if index == cardFrames.count {
-            insertionX = cardFrames.last?.maxX ?? 16
-        } else {
-            insertionX = (cardFrames[index - 1].maxX + cardFrames[index].minX) / 2
-        }
-        needsDisplay = true
-        return .move
-    }
-
-    private func clearInsertion() {
-        insertionX = nil
-        rawInsertionIndex = nil
-        needsDisplay = true
-    }
-}
 
 private final class TextCardEditor: NSView {
     var onCommit: ((String) -> Void)?

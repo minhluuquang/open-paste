@@ -3,6 +3,7 @@ import AppKit
 import OpenPasteCore
 
 let app = NSApplication.shared
+let appDelegate: AppDelegate
 do {
     let databasePath: String
     if let isolatedDatabasePath = ProcessInfo.processInfo.environment["OPENPASTE_DATABASE_PATH"],
@@ -17,8 +18,8 @@ do {
         )
         databasePath = applicationSupport.appendingPathComponent("OpenPaste/history.sqlite").path
     }
-    let delegate = AppDelegate(storage: try SQLiteStorage(path: databasePath))
-    app.delegate = delegate
+    appDelegate = AppDelegate(storage: try SQLiteStorage(path: databasePath))
+    app.delegate = appDelegate
 } catch {
     NSLog("OpenPaste failed to initialize SQLite storage: \(error.localizedDescription)")
     exit(1)

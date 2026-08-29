@@ -132,14 +132,28 @@ CREATE INDEX clipboard_items_history_created_at
     ON clipboard_items(is_in_history, created_at DESC);
 CREATE INDEX clipboard_items_pinboard_position
     ON clipboard_items(pinned_pinboard_id, pinboard_position);
+
+CREATE VIRTUAL TABLE clipboard_items_fts USING fts5(
+    search_text,
+    content = 'clipboard_items',
+    content_rowid = 'rowid',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
 ```
 
-The schema is current-only. Development databases are disposable; reset the local
-database after changing these tables. An item belongs to at most one pinboard. Ordered membership lives only in
+The table schema is current-only. Development databases are disposable; reset the local
+database after changing these tables. Compatibility migrations are limited to repairing
+derived data that can be rebuilt from the current tables. An item belongs to at most one
+pinboard. Ordered membership lives only in
 `clipboard_items.pinned_pinboard_id` and `pinboard_position`; there is no multi-board
 join table or item-ID array in `Pinboard`. `is_in_history` independently controls
 Clipboard visibility. Retention physically deletes an expired unpinned row but changes
 an expired pinned row to `is_in_history = 0`, preserving board membership and order.
+`clipboard_items_fts` is an external-content FTS5 index. Insert, delete, and
+`search_text` update triggers keep it synchronized with `clipboard_items`, including
+duplicate recaptures and later OCR updates.
+`SQLiteSchema` user version 1 rebuilds that derived index once for databases created
+before FTS5 indexing, preventing delete triggers from encountering missing index rows.
 Unpinning a board-only row deletes it so storage never retains an unreachable item.
 
 ## Clipboard Capture Pipeline
@@ -154,23 +168,32 @@ Read pasteboard contents → detect best content type
 Check app exclusion list → skip if source bundle ID matches
     │
     ▼
-Extract searchable text (direct text or Vision OCR for images)
+Persist the captured payload and returned stored UUID
     │
-    ▼
-Hash content → update the existing stored UUID for duplicate content
+    ├──────────────► Run retention and refresh visible collections immediately
     │
-    ▼
-Write immutable content-addressed blob and insert/update the SQLite row
-    │
-    ▼
-Fetch visible history → compute oldest-first retention candidates
-    │
-    ▼
-Expire candidates: delete unpinned rows; hide pinned rows from history
-    │
-    ▼
-Emit pipeline insertion callback → AppDelegate refreshes ClipboardLibraryService → UI refreshes the selected collection
+    └─ image only: analyze text asynchronously with VisionKit `ImageAnalyzer`
+                       │
+                       ▼
+                 Update `search_text` only if the stored UUID still exists
+                       │
+                       ▼
+                 Refresh active search after a nonempty OCR update
 ```
+
+## Clipboard Search Flow
+
+`ClipboardSearchRequest` carries free text plus Type, App, Device, Date, and Pinboard
+filters into `SQLiteStorage`. The storage layer compiles bound FTS5 word-prefix and
+complete-phrase expressions, searches all reachable rows rather than the selected
+collection, and returns every Clipboard or pinboard location for each result.
+
+The macOS `ClipboardSearchSession` debounces query edits and uses a monotonically
+increasing generation to reject stale results and errors. `AppDelegate` owns one global
+search session, reruns it after captures and mutations, and restores the pre-search
+collection when search ends. Image cards reuse one VisionKit `ImageAnalysis` per item
+within the session; `ImageAnalysisOverlayView` selects transcript ranges matching the
+free-text query and discards late analysis when cards or sessions change.
 
 
 ### Milestone 3 macOS Clipboard Library Flow

@@ -1,5 +1,6 @@
 import AppKit
 import OpenPasteCore
+@preconcurrency import VisionKit
 
 @MainActor
 protocol ClipboardCardViewDelegate: AnyObject {
@@ -8,35 +9,222 @@ protocol ClipboardCardViewDelegate: AnyObject {
     func clipboardCardViewMenu(_ card: ClipboardCardView) -> NSMenu?
 }
 
+/// Reusable 240 × 180 clipboard card guarded against stale asynchronous completions.
+@MainActor
 final class ClipboardCardView: NSView {
     weak var delegate: (any ClipboardCardViewDelegate)?
-    let item: ClipboardItem?
+    private(set) var item: ClipboardItem?
+    private(set) var configurationGeneration: UInt64 = 0
     var isSelected = false {
         didSet { refreshAppearance() }
     }
     var isNeighbor = false {
         didSet { refreshAppearance() }
     }
+    var previewImageForTesting: NSImage? {
+        imagePreviewView?.image
+    }
 
     private var pendingDragEvent: NSEvent?
-    private let presenter = CardContentPresenter()
     private let headerView = NSView()
     private let typeLabel = NSTextField(labelWithString: "")
+    private let thumbnailCache: ClipboardImageThumbnailCache
     private let timestampLabel = NSTextField(labelWithString: "")
     private let sourceIconView = NSImageView()
     private let previewContainer = NSView()
     private let footerLabel = NSTextField(labelWithString: "")
     private var dragSession: NSDraggingSession?
-    init(item: ClipboardItem?) {
-        self.item = item
-        super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 180))
+    private weak var imagePreviewView: NSImageView?
+    private var thumbnailTask: Task<Void, Never>?
+    private var imageAnalysisOverlayView: ImageAnalysisOverlayView?
+    private var searchHighlightTask: Task<Void, Never>?
+    private var searchHighlightGeneration = 0
+    init(
+        frame frameRect: NSRect,
+        thumbnailCache: ClipboardImageThumbnailCache = .shared
+    ) {
+        self.thumbnailCache = thumbnailCache
+        super.init(frame: frameRect)
         setup()
     }
 
+    convenience init(item: ClipboardItem?) {
+        self.init(frame: NSRect(x: 0, y: 0, width: 240, height: 180))
+        guard let item else { return }
+        configure(
+            item: item,
+            presentation: CardContentPresenter().presentation(for: item),
+            generation: 0
+        )
+    }
+
     required init?(coder: NSCoder) {
-        self.item = nil
+        thumbnailCache = .shared
         super.init(coder: coder)
         setup()
+    }
+
+    func configure(
+        item: ClipboardItem,
+        presentation: ClipboardCardPresentation,
+        generation: UInt64
+    ) {
+        prepareForReuse()
+        self.item = item
+        configurationGeneration = generation
+        setAccessibilityLabel(presentation.accessibilityLabel)
+
+        let sourceAppearance = ClipboardCardAppearanceCache.shared.sourceAppearance(for: item)
+        let headerColor = sourceAppearance.headerColor
+        headerView.layer?.backgroundColor = headerColor.cgColor
+        let headerTextColor = contrastingTextColor(for: headerColor)
+        typeLabel.textColor = headerTextColor
+        timestampLabel.textColor = headerTextColor.withAlphaComponent(0.86)
+        typeLabel.stringValue = presentation.typeName
+        timestampLabel.stringValue = presentation.relativeTimestamp
+        sourceIconView.image = sourceAppearance.icon
+        sourceIconView.toolTip = item.sourceAppName ?? item.sourceAppBundleID ?? "Source application"
+        sourceIconView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.9).cgColor
+        previewContainer.layer?.backgroundColor = NSColor.white.cgColor
+        footerLabel.stringValue = presentation.footer
+
+        let title = NSTextField(labelWithString: presentation.title)
+        title.textColor = NSColor.black
+        title.font = presentation.usesMonospacedFont
+            ? .monospacedSystemFont(ofSize: 13, weight: .regular)
+            : .systemFont(ofSize: 16, weight: .regular)
+        title.lineBreakMode = .byWordWrapping
+        title.maximumNumberOfLines = 5
+
+        switch item.contentType {
+        case .image:
+            let imageView = NSImageView()
+            imageView.imageScaling = .scaleProportionallyUpOrDown
+            imagePreviewView = imageView
+            installPreview(imageView, fillsContent: true)
+            let itemID = item.id
+            thumbnailTask = Task { [weak self, weak imageView, thumbnailCache] in
+                let thumbnail = await thumbnailCache.thumbnail(for: item)
+                guard let self,
+                      let imageView,
+                      !Task.isCancelled,
+                      self.item?.id == itemID,
+                      self.configurationGeneration == generation else { return }
+                imageView.image = thumbnail?.image
+            }
+        case .color:
+            let swatch = NSView()
+            swatch.wantsLayer = true
+            swatch.layer?.backgroundColor = ClipboardCardAppearanceCache.shared
+                .swatchColor(for: item)?.cgColor ?? NSColor.controlAccentColor.cgColor
+            installPreview(swatch, fillsContent: true)
+        case .file:
+            let icon = NSImageView(
+                image: ClipboardCardAppearanceCache.shared.fileIcon(for: item)
+            )
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.widthAnchor.constraint(equalToConstant: 52).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 52).isActive = true
+            let fileStack = NSStackView(views: [icon, title])
+            fileStack.orientation = .vertical
+            fileStack.alignment = .centerX
+            fileStack.spacing = 8
+            installPreview(fileStack)
+        default:
+            if !presentation.detail.isEmpty {
+                let detail = NSTextField(labelWithString: presentation.detail)
+                detail.font = .systemFont(ofSize: 12, weight: .regular)
+                detail.textColor = NSColor.darkGray
+                detail.lineBreakMode = .byTruncatingMiddle
+                installPreview(NSStackView(views: [title, detail]))
+            } else {
+                installPreview(title)
+            }
+        }
+        refreshAppearance()
+    }
+
+    /// Refreshes nonvisual state without tearing down the represented card hierarchy.
+    func updateRepresentedItem(_ item: ClipboardItem) {
+        guard self.item?.id == item.id else { return }
+        self.item = item
+    }
+
+    override func prepareForReuse() {
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
+        clearImageSearchHighlight()
+        pendingDragEvent = nil
+        dragSession = nil
+        previewContainer.subviews.forEach { $0.removeFromSuperview() }
+        imagePreviewView = nil
+        sourceIconView.image = nil
+        typeLabel.stringValue = ""
+        timestampLabel.stringValue = ""
+        footerLabel.stringValue = ""
+        setAccessibilityCustomActions([])
+        setAccessibilityLabel("Clipboard card")
+        toolTip = "Click to paste"
+        item = nil
+        isSelected = false
+        isNeighbor = false
+    }
+
+    func configureImageSearchHighlight(
+        query: ImageSearchHighlightRanges.Query,
+        cache: ImageSearchHighlightCache,
+        generation: Int
+    ) {
+        clearImageSearchHighlight()
+        guard let item,
+              item.contentType == .image,
+              !query.isEmpty,
+              let imagePreviewView else { return }
+
+        searchHighlightGeneration = generation
+        let overlay = ImageAnalysisOverlayView(frame: imagePreviewView.bounds)
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        overlay.trackingImageView = imagePreviewView
+        overlay.preferredInteractionTypes = [.textSelection]
+        overlay.isSupplementaryInterfaceHidden = true
+        imagePreviewView.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: imagePreviewView.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: imagePreviewView.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: imagePreviewView.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: imagePreviewView.bottomAnchor),
+        ])
+        imageAnalysisOverlayView = overlay
+
+        let itemID = item.id
+        let imageData = item.contentData
+        let cardGeneration = configurationGeneration
+        searchHighlightTask = Task { [weak self, weak overlay] in
+            guard let analysis = await cache.analysis(for: itemID, imageData: imageData),
+                  !Task.isCancelled,
+                  let self,
+                  let overlay,
+                  self.item?.id == itemID,
+                  self.configurationGeneration == cardGeneration,
+                  self.searchHighlightGeneration == generation,
+                  self.imageAnalysisOverlayView === overlay else { return }
+            let transcript = analysis.transcript
+            overlay.analysis = analysis
+            overlay.selectedRanges = ImageSearchHighlightRanges.matchingRanges(
+                query: query,
+                transcript: transcript
+            )
+            overlay.setContentsRectNeedsUpdate()
+        }
+    }
+
+    func clearImageSearchHighlight() {
+        searchHighlightGeneration += 1
+        searchHighlightTask?.cancel()
+        searchHighlightTask = nil
+        imageAnalysisOverlayView?.removeFromSuperview()
+        imageAnalysisOverlayView = nil
     }
 
     private func setup() {
@@ -48,7 +236,7 @@ final class ClipboardCardView: NSView {
         toolTip = "Click to paste"
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(accessibilityText())
+        setAccessibilityLabel("Clipboard card")
 
         headerView.translatesAutoresizingMaskIntoConstraints = false
         headerView.wantsLayer = true
@@ -61,7 +249,6 @@ final class ClipboardCardView: NSView {
         sourceIconView.wantsLayer = true
         sourceIconView.layer?.cornerRadius = 8
         sourceIconView.layer?.masksToBounds = true
-
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
         previewContainer.wantsLayer = true
         footerLabel.font = .systemFont(ofSize: 12, weight: .regular)
@@ -76,10 +263,7 @@ final class ClipboardCardView: NSView {
         headerView.addSubview(sourceIconView)
         addSubview(previewContainer)
         addSubview(footerLabel)
-
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 240),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
             headerView.topAnchor.constraint(equalTo: topAnchor),
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -102,75 +286,7 @@ final class ClipboardCardView: NSView {
             footerLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             footerLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
         ])
-        renderPreview()
         refreshAppearance()
-    }
-
-    private func renderPreview() {
-        guard let item else { return }
-
-        let headerColor = sourceAppColor(for: item)
-        headerView.layer?.backgroundColor = headerColor.cgColor
-        let headerTextColor = contrastingTextColor(for: headerColor)
-        typeLabel.textColor = headerTextColor
-        timestampLabel.textColor = headerTextColor.withAlphaComponent(0.86)
-        typeLabel.stringValue = typeName(for: item)
-        timestampLabel.stringValue = presenter.relativeTimestamp(for: item.createdAt)
-        sourceIconView.image = sourceAppIcon(for: item)
-        sourceIconView.toolTip = item.sourceAppName ?? item.sourceAppBundleID ?? "Source application"
-        sourceIconView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.9).cgColor
-        previewContainer.layer?.backgroundColor = NSColor.white.cgColor
-
-        let title = NSTextField(labelWithString: presenter.displayTitle(for: item))
-        title.textColor = NSColor.black
-        title.font = presenter.usesMonospacedFont(for: item)
-            ? .monospacedSystemFont(ofSize: 13, weight: .regular)
-            : .systemFont(ofSize: 16, weight: .regular)
-        title.lineBreakMode = .byWordWrapping
-        title.maximumNumberOfLines = 5
-
-        switch item.contentType {
-        case .image:
-            let imageView = NSImageView(image: NSImage(data: item.contentData) ?? NSImage())
-            imageView.imageScaling = .scaleProportionallyUpOrDown
-            installPreview(imageView, fillsContent: true)
-        case .color:
-            let swatch = NSView()
-            swatch.wantsLayer = true
-            swatch.layer?.backgroundColor = swatchColor(for: item)?.cgColor ?? NSColor.controlAccentColor.cgColor
-            installPreview(swatch, fillsContent: true)
-        case .file:
-            let icon = NSImageView(image: workspaceIcon(for: item))
-            icon.imageScaling = .scaleProportionallyUpOrDown
-            icon.translatesAutoresizingMaskIntoConstraints = false
-            icon.widthAnchor.constraint(equalToConstant: 52).isActive = true
-            icon.heightAnchor.constraint(equalToConstant: 52).isActive = true
-            let fileStack = NSStackView(views: [icon, title])
-            fileStack.orientation = .vertical
-            fileStack.alignment = .centerX
-            fileStack.spacing = 8
-            installPreview(fileStack)
-        default:
-            let detailText = presenter.detailText(for: item)
-            if !detailText.isEmpty {
-                let detail = NSTextField(labelWithString: detailText)
-                detail.font = .systemFont(ofSize: 12, weight: .regular)
-                detail.textColor = NSColor.darkGray
-                detail.lineBreakMode = .byTruncatingMiddle
-                installPreview(NSStackView(views: [title, detail]))
-            } else {
-                installPreview(title)
-            }
-        }
-
-        footerLabel.stringValue = footerText(for: item)
-    }
-
-    private func swatchColor(for item: ClipboardItem) -> NSColor? {
-        guard let data = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSColor.self, from: item.contentData) else {
-            return nil
-        }
-        return data
     }
 
     private func installPreview(_ preview: NSView, fillsContent: Bool = false) {
@@ -196,111 +312,12 @@ final class ClipboardCardView: NSView {
         }
     }
 
-    private func footerText(for item: ClipboardItem) -> String {
-        switch item.contentType {
-        case .text, .richText:
-            return "\(presenter.characterCount(for: item)) characters"
-        case .image:
-            guard let image = NSImage(data: item.contentData),
-                  let representation = image.representations.compactMap({ $0 as? NSBitmapImageRep }).first else {
-                return "Image"
-            }
-            return "\(representation.pixelsWide) × \(representation.pixelsHigh)"
-        case .url:
-            return presenter.detailText(for: item)
-        case .file:
-            return URL(fileURLWithPath: String(data: item.contentData, encoding: .utf8) ?? "").lastPathComponent
-        case .color:
-            return PasteService.colorHex(from: item.contentData) ?? "Color"
-        }
-    }
-
-    private func accessibilityText() -> String {
-        guard let item else { return "Clipboard card" }
-        let source = item.sourceAppName ?? "Unknown application"
-        return "\(typeName(for: item)) clipboard item from \(source), \(presenter.relativeTimestamp(for: item.createdAt)): \(presenter.displayTitle(for: item))"
-    }
-
-    private func typeName(for item: ClipboardItem) -> String {
-        switch item.contentType {
-        case .text: return "Text"
-        case .richText: return "Rich Text"
-        case .image: return "Image"
-        case .url: return "URL"
-        case .color: return "Color"
-        case .file: return "File"
-        }
-    }
-
-    private func sourceAppIcon(for item: ClipboardItem) -> NSImage {
-        guard let bundleIdentifier = item.sourceAppBundleID,
-              let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
-            return NSImage(named: NSImage.applicationIconName) ?? NSImage(size: NSSize(width: 32, height: 32))
-        }
-        return NSWorkspace.shared.icon(forFile: applicationURL.path)
-    }
-
-    private func sourceAppColor(for item: ClipboardItem) -> NSColor {
-        let icon = sourceAppIcon(for: item)
-        guard let cgImage = icon.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return .controlAccentColor
-        }
-        let bitmap = NSBitmapImageRep(cgImage: cgImage)
-        let xStep = max(1, bitmap.pixelsWide / 24)
-        let yStep = max(1, bitmap.pixelsHigh / 24)
-        var redTotal: CGFloat = 0
-        var greenTotal: CGFloat = 0
-        var blueTotal: CGFloat = 0
-        var totalWeight: CGFloat = 0
-
-        for y in stride(from: 0, to: bitmap.pixelsHigh, by: yStep) {
-            for x in stride(from: 0, to: bitmap.pixelsWide, by: xStep) {
-                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                let red = color.redComponent
-                let green = color.greenComponent
-                let blue = color.blueComponent
-                let maximum = max(red, green, blue)
-                let minimum = min(red, green, blue)
-                let saturation = maximum - minimum
-                let weight = saturation * color.alphaComponent
-                guard weight > 0.08, maximum > 0.12 else { continue }
-                redTotal += red * weight
-                greenTotal += green * weight
-                blueTotal += blue * weight
-                totalWeight += weight
-            }
-        }
-
-        guard totalWeight > 0 else { return .controlAccentColor }
-        let average = NSColor(
-            calibratedRed: redTotal / totalWeight,
-            green: greenTotal / totalWeight,
-            blue: blueTotal / totalWeight,
-            alpha: 1
-        )
-        var hue: CGFloat = 0
-        var saturation: CGFloat = 0
-        var brightness: CGFloat = 0
-        var alpha: CGFloat = 0
-        average.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
-        return NSColor(
-            calibratedHue: hue,
-            saturation: min(0.9, max(0.45, saturation * 1.3)),
-            brightness: min(0.88, max(0.55, brightness * 0.9)),
-            alpha: 1
-        )
-    }
-
     private func contrastingTextColor(for color: NSColor) -> NSColor {
         guard let color = color.usingColorSpace(.sRGB) else { return .white }
         let luminance = 0.2126 * color.redComponent
             + 0.7152 * color.greenComponent
             + 0.0722 * color.blueComponent
         return luminance > 0.72 ? .black : .white
-    }
-    private func workspaceIcon(for item: ClipboardItem) -> NSImage {
-        let path = String(data: item.contentData, encoding: .utf8) ?? ""
-        return NSWorkspace.shared.icon(forFile: URL(fileURLWithPath: path).path)
     }
 
     private func refreshAppearance() {
@@ -311,11 +328,6 @@ final class ClipboardCardView: NSView {
         let scale: CGFloat = isSelected && !reduceMotion ? 1.03 : 1
         alphaValue = isSelected ? 1 : (isNeighbor ? 0.96 : 0.9)
         layer?.transform = CATransform3DMakeScale(scale, scale, 1)
-    }
-
-    func scrollToVisible() {
-        guard let superview else { return }
-        _ = superview.scrollToVisible(convert(bounds, to: superview))
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -334,13 +346,22 @@ final class ClipboardCardView: NSView {
         guard hypot(deltaX, deltaY) >= 6 else { return }
         let items = delegate?.clipboardCardViewDragItems(self) ?? [item]
         let draggingItems = items.enumerated().map { offset, draggedItem in
-            let draggingItem = NSDraggingItem(pasteboardWriter: ClipboardPasteboardWriter(item: draggedItem))
+            let draggingItem = NSDraggingItem(
+                pasteboardWriter: ClipboardPasteboardWriter(item: draggedItem)
+            )
             let inset = CGFloat(min(offset, 3)) * 3
-            draggingItem.setDraggingFrame(bounds.offsetBy(dx: inset, dy: -inset), contents: self)
+            draggingItem.setDraggingFrame(
+                bounds.offsetBy(dx: inset, dy: -inset),
+                contents: self
+            )
             return draggingItem
         }
         guard !draggingItems.isEmpty else { return }
-        dragSession = beginDraggingSession(with: draggingItems, event: pendingDragEvent, source: DragSource.shared)
+        dragSession = beginDraggingSession(
+            with: draggingItems,
+            event: pendingDragEvent,
+            source: DragSource.shared
+        )
         dragSession?.draggingFormation = .pile
         self.pendingDragEvent = nil
     }

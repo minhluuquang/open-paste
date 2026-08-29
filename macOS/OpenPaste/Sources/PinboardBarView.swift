@@ -9,6 +9,11 @@ final class PinboardBarView: NSView {
     var onDeletePinboard: ((Pinboard) -> Void)?
     var onMoveItems: (([UUID], UUID) -> Bool)?
     var onMovePinboard: ((UUID, Int) -> Bool)?
+    var onBeginSearch: (() -> Void)?
+    var onSearchRequestChange: ((ClipboardSearchRequest) -> Void)?
+    var onFocusSearchResults: (() -> Void)?
+    var onEndSearch: ((ClipboardCollectionSelection?) -> Void)?
+    var onRequestDismiss: (() -> Void)?
 
     private let clipboardTab = ClipboardTabContainerView()
     private let clipboardButton = PinboardBarButton()
@@ -16,10 +21,21 @@ final class PinboardBarView: NSView {
     private let tabsDocumentView = PinboardTabsDocumentView()
     private let tabsStackView = NSStackView()
     private let addButton = NSButton()
+    private let searchButton = NSButton()
     private let collectionControlsStackView = NSStackView()
+    private let searchControlsStackView = NSStackView()
+    private let compactCollectionStackView = NSStackView()
+    private let searchBar = ClipboardSearchBarView()
     private var pinboards: [Pinboard] = []
     private var selection = ClipboardCollectionSelection.history
+    private var searchRequest = ClipboardSearchRequest()
+    private var searchFilterOptions = ClipboardSearchFilterOptions()
+    private var compactPinboardIDByButton: [ObjectIdentifier: UUID] = [:]
     private var tabsWidthConstraint: NSLayoutConstraint?
+    private var filtersPopover: NSPopover?
+    private(set) var isSearching = false
+    private(set) var lastRevealedFilterCategory: ClipboardSearchFilterCategory?
+    private(set) var filterPresentationCount = 0
 
     var creationAnchorView: NSView { addButton }
 
@@ -57,16 +73,105 @@ final class PinboardBarView: NSView {
         tabsDocumentView.onMovePinboard = onMovePinboard
         needsLayout = true
         updateTabsViewportWidth()
+        if isSearching {
+            rebuildCompactCollectionControls()
+            searchBar.update(
+                request: searchRequest,
+                filterOptions: searchFilterOptions,
+                pinboards: pinboards
+            )
+        }
+    }
+
+    func beginSearch(initialText: String?) {
+        isSearching = true
+        collectionControlsStackView.isHidden = true
+        searchButton.isHidden = true
+        searchControlsStackView.isHidden = false
+        rebuildCompactCollectionControls()
+        searchBar.activate(initialText: initialText)
+    }
+
+    func updateSearch(
+        request: ClipboardSearchRequest,
+        filterOptions: ClipboardSearchFilterOptions,
+        pinboards: [Pinboard]
+    ) {
+        searchRequest = request
+        searchFilterOptions = filterOptions
+        self.pinboards = pinboards
+        rebuildCompactCollectionControls()
+        searchBar.update(request: request, filterOptions: filterOptions, pinboards: pinboards)
+    }
+
+    var isSearchQueryFocused: Bool {
+        searchBar.isQueryFocused
+    }
+
+    func focusQuery() {
+        searchBar.focusQuery()
+    }
+    func restoreSearchQueryFocus(selectedRange: NSRange?) {
+        searchBar.restoreQueryFocus(selectedRange: selectedRange)
+    }
+
+
+    func endSearch() {
+        isSearching = false
+        filtersPopover?.close()
+        filtersPopover = nil
+        _ = searchBar.closeSuggestions()
+        searchControlsStackView.isHidden = true
+        collectionControlsStackView.isHidden = false
+        searchButton.isHidden = false
+    }
+
+    func showAllFilters(_ category: ClipboardSearchFilterCategory? = nil) {
+        lastRevealedFilterCategory = category
+        filterPresentationCount += 1
+        filtersPopover?.close()
+        let controller = ClipboardSearchFiltersViewController(
+            request: searchRequest,
+            filterOptions: searchFilterOptions,
+            pinboards: pinboards,
+            revealCategory: category
+        )
+        controller.onRequestChange = { [weak self] request in
+            guard let self else { return }
+            searchBar.replaceRequest(request)
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = controller
+        popover.contentSize = controller.preferredContentSize
+        filtersPopover = popover
+        guard window != nil else { return }
+        popover.show(relativeTo: searchBar.bounds, of: searchBar, preferredEdge: .maxY)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let clipboardPoint = clipboardTab.convert(point, from: self)
-        if clipboardTab.bounds.contains(clipboardPoint) {
-            return clipboardTab
+        // NSStackView can route the shared field editor across sibling search buttons.
+        // Hit-test each toolbar region directly before falling back to the outer stack.
+        if isSearching {
+            if let searchTarget = toolbarHitTarget(in: searchBar, at: point) {
+                return searchTarget
+            }
+            if let collectionTarget = toolbarHitTarget(
+                in: compactCollectionStackView,
+                at: point
+            ) {
+                return collectionTarget
+            }
+            return super.hitTest(point)
         }
-        let addPoint = addButton.convert(point, from: self)
-        if addButton.bounds.contains(addPoint) {
-            return addButton
+        if let searchTarget = toolbarHitTarget(in: searchButton, at: point) {
+            return searchTarget
+        }
+        if let clipboardTarget = toolbarHitTarget(in: clipboardTab, at: point) {
+            return clipboardTarget
+        }
+        if let addTarget = toolbarHitTarget(in: addButton, at: point) {
+            return addTarget
         }
         let scrollPoint = tabsScrollView.convert(point, from: self)
         guard tabsScrollView.bounds.contains(scrollPoint) else {
@@ -77,6 +182,13 @@ final class PinboardBarView: NSView {
             return tab
         }
         return tabsScrollView
+    }
+
+    private func toolbarHitTarget(in view: NSView, at point: NSPoint) -> NSView? {
+        guard !view.isHidden else { return nil }
+        let localPoint = view.convert(point, from: self)
+        guard view.bounds.contains(localPoint) else { return nil }
+        return view.hitTest(localPoint)
     }
     override func layout() {
         updateTabsViewportWidth()
@@ -90,7 +202,9 @@ final class PinboardBarView: NSView {
         } + CGFloat(max(0, tabsStackView.arrangedSubviews.count - 1)) * tabsStackView.spacing
         let clipboardWidth = max(clipboardTab.frame.width, clipboardTab.intrinsicContentSize.width)
         let addWidth = max(addButton.frame.width, addButton.intrinsicContentSize.width)
-        let fixedGroupWidth = clipboardWidth + addWidth + collectionControlsStackView.spacing * 2
+        let searchWidth = max(searchButton.frame.width, searchButton.intrinsicContentSize.width)
+        let fixedGroupWidth = searchWidth + clipboardWidth + addWidth
+            + collectionControlsStackView.spacing * 3
         let maximumTabsWidth = max(0, bounds.width - fixedGroupWidth - 32)
         let targetWidth = min(contentWidth, maximumTabsWidth)
         if abs(tabsWidthConstraint.constant - targetWidth) > 0.5 {
@@ -148,14 +262,65 @@ final class PinboardBarView: NSView {
         addButton.action = #selector(createPinboard)
         addButton.setAccessibilityLabel("Create Pinboard")
 
+        searchButton.translatesAutoresizingMaskIntoConstraints = false
+        searchButton.title = ""
+        searchButton.bezelStyle = .inline
+        searchButton.image = NSImage(
+            systemSymbolName: "magnifyingglass",
+            accessibilityDescription: "Search Clipboard"
+        )?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
+        searchButton.imagePosition = .imageOnly
+        searchButton.target = self
+        searchButton.action = #selector(beginSearchFromButton)
+        searchButton.setAccessibilityLabel("Search Clipboard")
+        searchButton.toolTip = "Search Clipboard (⌘F)"
+
         collectionControlsStackView.orientation = .horizontal
         collectionControlsStackView.alignment = .centerY
         collectionControlsStackView.spacing = 12
         collectionControlsStackView.translatesAutoresizingMaskIntoConstraints = false
+        collectionControlsStackView.addArrangedSubview(searchButton)
         collectionControlsStackView.addArrangedSubview(clipboardTab)
         collectionControlsStackView.addArrangedSubview(tabsScrollView)
         collectionControlsStackView.addArrangedSubview(addButton)
         addSubview(collectionControlsStackView)
+
+        searchBar.onRequestChange = { [weak self] request in
+            self?.searchRequest = request
+            self?.onSearchRequestChange?(request)
+        }
+        searchBar.onShowAllFilters = { [weak self] category in
+            self?.showAllFilters(category)
+        }
+        searchBar.onFocusResults = { [weak self] in
+            self?.onFocusSearchResults?()
+        }
+        searchBar.onCloseSearch = { [weak self] in
+            self?.onEndSearch?(nil)
+        }
+        searchBar.onRequestDismiss = { [weak self] in
+            self?.onRequestDismiss?()
+        }
+
+        compactCollectionStackView.orientation = .horizontal
+        compactCollectionStackView.alignment = .centerY
+        compactCollectionStackView.spacing = 5
+        compactCollectionStackView.translatesAutoresizingMaskIntoConstraints = false
+
+        searchControlsStackView.orientation = .horizontal
+        searchControlsStackView.alignment = .centerY
+        searchControlsStackView.spacing = 10
+        searchControlsStackView.translatesAutoresizingMaskIntoConstraints = false
+        searchControlsStackView.addArrangedSubview(searchBar)
+        searchControlsStackView.addArrangedSubview(compactCollectionStackView)
+        searchControlsStackView.isHidden = true
+        addSubview(searchControlsStackView)
+
+        let proportionalSearchWidthConstraint = searchBar.widthAnchor.constraint(
+            equalTo: widthAnchor,
+            multiplier: 0.48
+        )
+        proportionalSearchWidthConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 44),
@@ -177,9 +342,64 @@ final class PinboardBarView: NSView {
 
             addButton.widthAnchor.constraint(equalToConstant: 28),
             addButton.heightAnchor.constraint(equalToConstant: 28),
+            searchButton.widthAnchor.constraint(equalToConstant: 28),
+            searchButton.heightAnchor.constraint(equalToConstant: 28),
+
+            searchControlsStackView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            searchControlsStackView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            searchControlsStackView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            searchControlsStackView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            searchBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 260),
+            searchBar.widthAnchor.constraint(lessThanOrEqualToConstant: 760),
+            proportionalSearchWidthConstraint,
         ])
     }
 
+
+    private func rebuildCompactCollectionControls() {
+        for view in compactCollectionStackView.arrangedSubviews {
+            compactCollectionStackView.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        compactPinboardIDByButton.removeAll()
+
+        let historyButton = NSButton()
+        historyButton.bezelStyle = .inline
+        historyButton.image = NSImage(
+            systemSymbolName: "clock.arrow.circlepath",
+            accessibilityDescription: "Show in Clipboard"
+        )
+        historyButton.imagePosition = .imageOnly
+        historyButton.target = self
+        historyButton.action = #selector(exitSearchToHistory)
+        historyButton.setAccessibilityLabel("Show Clipboard")
+        compactCollectionStackView.addArrangedSubview(historyButton)
+
+        for pinboard in pinboards {
+            let button = NSButton()
+            button.bezelStyle = .inline
+            button.image = PinboardColorPalette.dotImage(colorIndex: pinboard.colorIndex, diameter: 12)
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(exitSearchToPinboard(_:))
+            button.setAccessibilityLabel("Show \(pinboard.name) Pinboard")
+            compactPinboardIDByButton[ObjectIdentifier(button)] = pinboard.id
+            compactCollectionStackView.addArrangedSubview(button)
+        }
+    }
+
+    @objc private func beginSearchFromButton() {
+        onBeginSearch?()
+    }
+
+    @objc private func exitSearchToHistory() {
+        onEndSearch?(.history)
+    }
+
+    @objc private func exitSearchToPinboard(_ sender: NSButton) {
+        guard let pinboardID = compactPinboardIDByButton[ObjectIdentifier(sender)] else { return }
+        onEndSearch?(.pinboard(pinboardID))
+    }
 
     @objc private func createPinboard() {
         onCreatePinboard?(addButton)

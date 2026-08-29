@@ -2,7 +2,11 @@ import Foundation
 
 /// Persists clipboard history and ordered personal pinboard membership.
 public protocol StorageServicing: Sendable {
-    func insert(_ item: ClipboardItem) throws
+    @discardableResult
+    func insert(_ item: ClipboardItem) throws -> UUID
+    func updateSearchText(_ searchText: String?, forItemID id: UUID) throws -> Bool
+    func search(_ request: ClipboardSearchRequest) async throws -> [ClipboardSearchResult]
+    func fetchSearchFilterOptions() throws -> ClipboardSearchFilterOptions
     func fetchHistoryItems() throws -> [ClipboardItem]
     func expireHistoryItems(ids: [UUID]) throws
     func deleteItems(ids: [UUID]) throws
