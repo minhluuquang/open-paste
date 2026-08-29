@@ -19,7 +19,7 @@
 
 ## Milestone 2 — Visual History Panel (macOS)
 
-- [x] Bottom-anchored panel window (non-activating `NSPanel`, `.floating` level)
+- [x] Bottom-anchored transient `NSPanel` at `.floating` level
 - [x] Horizontal card carousel showing rich previews per content type:
   - [x] Text excerpt cards (formatted, truncated)
   - [x] Image thumbnail cards
@@ -32,7 +32,7 @@
 - [x] Click-to-paste interaction
 - [x] Drag-and-drop from panel into any app
 - [x] Paste-as-plain-text (Shift+Enter or configurable shortcut)
-- [x] Panel resize by dragging top edge; Compact Mode collapse
+- [x] Fixed-height panel without resize or Compact Mode controls
 - [x] Quick Look full preview (Space key)
 - [x] In-place text editing (⌘E)
 

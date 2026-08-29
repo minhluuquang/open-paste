@@ -79,7 +79,7 @@ final class ClipboardPanelView: NSView {
     private var editor: TextCardEditor?
     private var pinboardPopover: NSPopover?
     private let cardWidth: CGFloat = 240
-    private let cardHeight: CGFloat = 180
+    private let cardHeight: CGFloat = 225
     private let horizontalPadding: CGFloat = 16
     private let verticalPadding: CGFloat = 10
 
@@ -94,14 +94,9 @@ final class ClipboardPanelView: NSView {
     var representedCardCount: Int {
         collectionView.visibleItems().count
     }
-    var representedCardObjectIDs: [ObjectIdentifier] {
-        collectionView.visibleItems().map { ObjectIdentifier($0) }
-    }
     var emptyMessage: String {
         emptyLabel.stringValue
     }
-    private(set) var snapshotApplicationCount = 0
-    private(set) var explicitLayoutFlushCount = 0
     var representedCardViewsForTesting: [ClipboardCardView] {
         visibleCardViews().sorted { lhs, rhs in
             let leftIndex = lhs.item.flatMap { item in items.firstIndex(where: { $0.id == item.id }) }
@@ -110,16 +105,6 @@ final class ClipboardPanelView: NSView {
                 ?? .max
             return leftIndex < rightIndex
         }
-    }
-    var representedCardObjectIDsByItemIDForTesting: [UUID: ObjectIdentifier] {
-        Dictionary(uniqueKeysWithValues: visibleCardViews().compactMap { card in
-            card.item.map { ($0.id, ObjectIdentifier(card)) }
-        })
-    }
-    var representedCardGenerationsByItemIDForTesting: [UUID: UInt64] {
-        Dictionary(uniqueKeysWithValues: visibleCardViews().compactMap { card in
-            card.item.map { ($0.id, card.configurationGeneration) }
-        })
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -348,7 +333,6 @@ final class ClipboardPanelView: NSView {
             cacheHit: currentIdentifiers == newIdentifiers,
             representedCardCount: representedCardCount
         )
-        snapshotApplicationCount += 1
         let previousFocusedID = focusedItemID
         let previousSelectedIDs = Set(selectedItemIDs)
         let previousItemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
@@ -709,8 +693,8 @@ final class ClipboardPanelView: NSView {
 
         collectionViewLayout.scrollDirection = .horizontal
         collectionViewLayout.itemSize = NSSize(width: cardWidth, height: cardHeight)
-        collectionViewLayout.minimumInteritemSpacing = 12
-        collectionViewLayout.minimumLineSpacing = 12
+        collectionViewLayout.minimumInteritemSpacing = 16
+        collectionViewLayout.minimumLineSpacing = 16
         collectionViewLayout.sectionInset = NSEdgeInsets(
             top: verticalPadding,
             left: horizontalPadding,

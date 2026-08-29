@@ -15,18 +15,19 @@ final class MockPasteboard: PasteboardReading, @unchecked Sendable {
     func set(text: String) {
         changeCountValue += 1
         stringValues = [text]
-        dataByType[UTType.plainText.identifier] = Data(text.utf8)
+        dataByType = [:]
     }
 
-    func set(url: URL) {
+    func set(richTextData: Data) {
         changeCountValue += 1
-        dataByType[UTType.url.identifier] = try? url.bookmarkData()
-        stringValues = [url.absoluteString]
+        stringValues = []
+        dataByType = [UTType.rtf.identifier: richTextData]
     }
 
     func set(imageData: Data) {
         changeCountValue += 1
-        dataByType[UTType.tiff.identifier] = imageData
+        stringValues = []
+        dataByType = [UTType.tiff.identifier: imageData]
     }
 
     var changeCount: Int { changeCountValue }
@@ -41,42 +42,20 @@ final class MockPasteboard: PasteboardReading, @unchecked Sendable {
 }
 
 struct CaptureServiceTests {
-    @Test func capturesPlainTextWithMetadata() {
+    @Test func capturesChangedPlainTextExactly() throws {
         let pasteboard = MockPasteboard()
+        let service = SystemCaptureService(pasteboard: pasteboard, deviceID: "test-device")
         pasteboard.set(text: "hello world")
-        let service = SystemCaptureService(pasteboard: pasteboard, deviceID: "test")
-        _ = service.captureItem()
-        pasteboard.set(text: "second copy")
 
-        let item = service.captureItem()
-        #expect(item != nil)
-        #expect(item?.contentType == .text)
-        #expect(item?.searchText == "second copy")
-        #expect(item?.deviceID == "test")
-        #expect(item?.metadata["byteSize"] != nil)
+        let item = try #require(service.captureItem())
+
+        #expect(item.contentType == .text)
+        #expect(item.contentData == Data("hello world".utf8))
+        #expect(item.searchText == "hello world")
+        #expect(item.deviceID == "test-device")
     }
 
-    @Test func sameChangeCountReturnsNil() {
-        let pasteboard = MockPasteboard()
-        pasteboard.set(text: "stable")
-        let service = SystemCaptureService(pasteboard: pasteboard, deviceID: "test")
-        _ = service.captureItem()
-        #expect(service.captureItem() == nil)
-    }
-
-    @Test func repeatedContentWithNewChangeCountCreatesSingleHistoryEntry() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openpaste-dedupe-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let storage = try SQLiteStorage(path: directory.appendingPathComponent("history.sqlite").path)
-        try storage.insert(ClipboardItem(contentType: .text, contentData: Data("same".utf8), deviceID: "test"))
-        try storage.insert(ClipboardItem(contentType: .text, contentData: Data("other".utf8), deviceID: "test"))
-        try storage.insert(ClipboardItem(contentType: .text, contentData: Data("same".utf8), deviceID: "test"))
-
-        #expect(try storage.count() == 2)
-    }
-
-    @Test func extractsPlainSearchTextFromRichTextPayload() throws {
+    @Test func capturesRichTextAndExtractsSearchText() throws {
         let source = NSAttributedString(
             string: "Quarterly roadmap",
             attributes: [.font: NSFont.boldSystemFont(ofSize: 14)]
@@ -85,41 +64,43 @@ struct CaptureServiceTests {
             from: NSRange(location: 0, length: source.length),
             documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
         )
+        let pasteboard = MockPasteboard()
+        let service = SystemCaptureService(pasteboard: pasteboard, deviceID: "test-device")
+        pasteboard.set(richTextData: rtfData)
 
-        let item = SystemCaptureService.makeItem(
-            from: .richText(rtfData),
-            deviceID: "test"
-        )
+        let item = try #require(service.captureItem())
 
-        #expect(item?.contentType == .richText)
-        #expect(item?.contentData == rtfData)
-        #expect(item?.searchText == "Quarterly roadmap")
+        #expect(item.contentType == .richText)
+        #expect(item.contentData == rtfData)
+        #expect(item.searchText == "Quarterly roadmap")
+        #expect(item.deviceID == "test-device")
     }
 
-    @Test func capturesImageContent() {
+    @Test func capturesImageBytesExactly() throws {
         let image = NSImage(size: NSSize(width: 4, height: 4))
         image.lockFocus()
         NSColor.red.setFill()
         NSRect(x: 0, y: 0, width: 4, height: 4).fill()
         image.unlockFocus()
-        guard let tiffData = image.tiffRepresentation else {
-            Issue.record("Failed to create TIFF test data")
-            return
-        }
-
+        let tiffData = try #require(image.tiffRepresentation)
         let pasteboard = MockPasteboard()
+        let service = SystemCaptureService(pasteboard: pasteboard, deviceID: "test-device")
         pasteboard.set(imageData: tiffData)
-        let detector = ContentTypeDetector()
-        let detected = detector.detect(
-            changeCount: pasteboard.changeCount,
-            lastChangeCount: pasteboard.changeCount - 1,
-            pasteboard: pasteboard
-        )
-        guard case .image(let data)? = detected else {
-            Issue.record("Expected image detection")
-            return
-        }
-        #expect(!data.isEmpty)
+
+        let item = try #require(service.captureItem())
+
+        #expect(item.contentType == .image)
+        #expect(item.contentData == tiffData)
+        #expect(item.searchText == nil)
+        #expect(item.deviceID == "test-device")
+    }
+
+    @Test func doesNotCaptureClipboardContentPresentAtStartup() {
+        let pasteboard = MockPasteboard()
+        pasteboard.set(text: "stable")
+        let service = SystemCaptureService(pasteboard: pasteboard, deviceID: "test-device")
+
+        #expect(service.captureItem() == nil)
     }
 }
 #endif

@@ -198,8 +198,8 @@ free-text query and discards late analysis when cards or sessions change.
 
 ### Milestone 3 macOS Clipboard Library Flow
 
-`PanelWindowController` owns the non-activating translucent panel shell, resize handle,
-compact-mode state, and `ClipboardPanelView`. `ClipboardPanelView` composes
+`PanelWindowController` owns the transient, focus-trapping translucent panel shell,
+fixed display-width sizing, and `ClipboardPanelView`. `ClipboardPanelView` composes
 `PinboardBarView` above ordered `ClipboardCardView`s and forwards collection selection,
 focused-item activation, multi-selection management, deletion, editing, and drag commits
 to the app delegate.

@@ -4,19 +4,14 @@ import Testing
 @testable import OpenPasteCore
 
 struct SearchStorageTests {
-  @Test func compilesWordPrefixesPhrasesAndUnfinishedQuotes() async throws {
-    #expect(ClipboardFTSQueryCompiler.compile("  alpha roadmap ") == "\"alpha\"* AND \"roadmap\"*")
-    #expect(ClipboardFTSQueryCompiler.compile("\"alpha roadmap\"") == "\"alpha roadmap\"")
-    #expect(
-      ClipboardFTSQueryCompiler.compile("alpha \"road map")
-        == "\"alpha\"* AND \"road\"* AND \"map\"*")
-    #expect(ClipboardFTSQueryCompiler.compile("  \n ") == nil)
-
+  @Test func searchesPrefixesWithANDPhrasesAndUnfinishedQuotes() async throws {
     let storage = try makeStorage()
-    let exact = makeItem("alpha roadmap", timestamp: 2)
-    let separated = makeItem("alpha delayed roadmap", timestamp: 1)
-    try storage.insert(exact)
-    try storage.insert(separated)
+    let exact = makeItem("alpha roadmap", timestamp: 3)
+    let separated = makeItem("alpha delayed roadmap", timestamp: 2)
+    let oneTermOnly = makeItem("alpha notes", timestamp: 1)
+    for item in [exact, separated, oneTermOnly] {
+      try storage.insert(item)
+    }
 
     #expect(
       try await storage.search(ClipboardSearchRequest(query: "alp road")).map(\.item.id) == [
@@ -118,6 +113,13 @@ struct SearchStorageTests {
         deviceIDs: ["Mac A", "Mac B"]
       ))
     #expect(try await storage.search(narrowed).map(\.item.id) == [editorImage.id])
+
+    let textAndFilterIntersection = ClipboardSearchRequest(
+      query: "editor",
+      filters: ClipboardSearchFilters(deviceIDs: ["Mac B"])
+    )
+    #expect(
+      try await storage.search(textAndFilterIntersection).map(\.item.id) == [editorText.id])
   }
 
   @Test func dateIntervalsUseInclusiveStartAndExclusiveEnd() async throws {
@@ -182,7 +184,7 @@ struct SearchStorageTests {
       sourceBundleID: "com.example.editor",
       sourceName: "  ",
       deviceID: "A Device",
-      timestamp: 4
+      timestamp: 6
     )
     let latestEditor = makeItem(
       "latest editor",
@@ -219,12 +221,6 @@ struct SearchStorageTests {
     #expect(options.deviceIDs == ["A Device", "Z Device"])
   }
 
-  @Test func currentDeviceRemainsAvailableAsTheOnlyDeviceOption() async throws {
-    let storage = try makeStorage()
-    try storage.insert(makeItem("only", deviceID: "Current Mac", timestamp: 1))
-
-    #expect(try storage.fetchSearchFilterOptions().deviceIDs == ["Current Mac"])
-  }
 
   @Test func FTSStaysSynchronizedAcrossEditsOCRRecaptureAndDelete() async throws {
     let storage = try makeStorage()

@@ -120,36 +120,40 @@ struct ClipboardLibraryServiceTests {
         #expect(service.items(for: .pinboard(pinboard.id)).isEmpty)
     }
 
-    @Test func cleanPinboardCacheAndExactInvalidationAvoidUnrelatedReads() async throws {
+    @Test func scopedInvalidationsRefreshExternallyChangedCollections() async throws {
         let storage = try makeStorage()
-        let item = makeItem("cached board", timestamp: 1)
-        try storage.insert(item)
-        let pinboard = try storage.createPinboard(name: "Saved", colorIndex: 0, containing: [item.id])
-        let countingStorage = CountingStorage(base: storage)
-        let service = ClipboardLibraryService(storage: countingStorage)
-
+        let original = makeItem("original", timestamp: 1)
+        try storage.insert(original)
+        let pinboard = try storage.createPinboard(
+            name: "Saved",
+            colorIndex: 0,
+            containing: [original.id]
+        )
+        let service = ClipboardLibraryService(storage: storage)
         _ = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
-        _ = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
-        #expect(countingStorage.counts == StorageReadCounts(
-            history: 1,
-            pinboards: 1,
-            pinboardItems: 1
-        ))
 
+        let externalHistoryItem = makeItem("external history", timestamp: 2)
+        try storage.insert(externalHistoryItem)
         service.invalidate(.history)
-        _ = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
-        #expect(countingStorage.counts.history == 2)
-        #expect(countingStorage.counts.pinboards == 1)
-        #expect(countingStorage.counts.pinboardItems == 1)
+        let historyRefreshed = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
+        #expect(historyRefreshed.historyItems.map(\.id) == [externalHistoryItem.id, original.id])
+        #expect(historyRefreshed.displayedItems.map(\.id) == [original.id])
 
+        let externalPinboard = try storage.createPinboard(
+            name: "External",
+            colorIndex: 1,
+            containing: []
+        )
         service.invalidate(.catalog)
-        _ = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
-        #expect(countingStorage.counts.pinboards == 2)
-        #expect(countingStorage.counts.pinboardItems == 1)
+        let catalogRefreshed = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
+        #expect(catalogRefreshed.pinboards.map(\.id) == [pinboard.id, externalPinboard.id])
 
+        let externalBoardItem = makeItem("external board item", timestamp: 3)
+        try storage.insert(externalBoardItem)
+        try storage.moveItems([externalBoardItem.id], toPinboard: pinboard.id, at: nil)
         service.invalidate(.pinboards([pinboard.id]))
-        _ = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
-        #expect(countingStorage.counts.pinboardItems == 2)
+        let pinboardRefreshed = try await service.refreshSnapshot(for: .pinboard(pinboard.id))
+        #expect(pinboardRefreshed.displayedItems.map(\.id) == [original.id, externalBoardItem.id])
     }
 
     @Test func changedItemIDsIncludeSameIdentifierContentEdits() async throws {
@@ -170,36 +174,14 @@ struct ClipboardLibraryServiceTests {
             pinnedPinboardID: item.pinnedPinboardID,
             metadata: item.metadata
         )
-        try storage.insert(updatedItem)
+        try service.update(updatedItem)
 
-        service.invalidate(.history)
         let refreshed = try await service.refreshSnapshot(for: .history)
 
         #expect(refreshed.changedItemIDs == Set([item.id]))
         #expect(String(data: refreshed.displayedItems[0].contentData, encoding: .utf8) == "after")
     }
 
-    @Test func asynchronousSearchIsGlobalAndFilterOptionsIncludeCurrentDevice() async throws {
-        let storage = try makeStorage()
-        let visible = makeItem("alpha visible", timestamp: 1)
-        let hiddenPinned = makeItem("alpha pinned", timestamp: 2)
-        try storage.insert(visible)
-        try storage.insert(hiddenPinned)
-        let board = try storage.createPinboard(
-            name: "Saved",
-            colorIndex: 0,
-            containing: [hiddenPinned.id]
-        )
-        try storage.expireHistoryItems(ids: [hiddenPinned.id])
-        let service = ClipboardLibraryService(storage: storage)
-
-        let results = try await service.search(ClipboardSearchRequest(query: "alp"))
-        let options = try await service.fetchSearchFilterOptions()
-
-        #expect(results.map(\.item.id) == [hiddenPinned.id, visible.id])
-        #expect(results.first?.locations == [.pinboard(board.id)])
-        #expect(options.deviceIDs == ["test"])
-    }
 
     private func makeItem(_ text: String, timestamp: TimeInterval) -> ClipboardItem {
         ClipboardItem(

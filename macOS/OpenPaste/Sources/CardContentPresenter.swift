@@ -82,13 +82,6 @@ struct CardContentPresenter {
         presentation(for: item).detail
     }
 
-    func usesMonospacedFont(for item: ClipboardItem) -> Bool {
-        textUsesMonospacedFont(decodedStringValue(item))
-    }
-
-    func truncatedText(for item: ClipboardItem, maximumCharacters: Int = 240) -> String {
-        String(decodedStringValue(item).prefix(maximumCharacters))
-    }
 
     func characterCount(for item: ClipboardItem) -> Int {
         decodedStringValue(item).count

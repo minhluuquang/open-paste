@@ -5,72 +5,77 @@ import Testing
 @testable import OpenPasteCore
 
 struct SQLiteStorageTests {
-  private func makeStorage() throws -> (SQLiteStorage, URL) {
+  private func makeStorage() throws -> SQLiteStorage {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString, isDirectory: true)
-    let storage = try SQLiteStorage(path: directory.appendingPathComponent("history.sqlite").path)
-    return (storage, directory)
+    return try SQLiteStorage(path: directory.appendingPathComponent("history.sqlite").path)
   }
 
-  private func makeItem(pinboardID: UUID? = nil) -> ClipboardItem {
+  private func makeItem() -> ClipboardItem {
     ClipboardItem(
       contentType: .text,
-      contentData: Data((pinboardID?.uuidString ?? "persistent clipboard item").utf8),
+      contentData: Data("persistent clipboard item".utf8),
       searchText: "persistent",
       sourceAppBundleID: "com.example.editor",
       sourceAppName: "Editor",
       createdAt: Date(timeIntervalSince1970: 123_456),
       deviceID: "test-device",
-      pinnedPinboardID: pinboardID,
       metadata: ["kind": "snippet"]
     )
   }
 
-  @Test func insertsFetchesAndCountsItems() throws {
-    let (storage, _) = try makeStorage()
-    let item = makeItem()
-
-    try storage.insert(item)
-
-    #expect(try storage.count() == 1)
-    let fetched = try storage.fetchHistoryItems()
-    #expect(fetched.count == 1)
-    #expect(fetched.first?.id == item.id)
-    #expect(fetched.first?.contentData == item.contentData)
-    #expect(fetched.first?.metadata == item.metadata)
-    #expect(fetched.first?.pinnedPinboardID == nil)
-  }
-
-  @Test func permanentlyDeletesPinnedAndUnpinnedItems() throws {
-    let (storage, _) = try makeStorage()
-    let unpinned = makeItem()
-    let pinned = ClipboardItem(
-      contentType: .text,
-      contentData: Data("pinned clipboard item".utf8),
-      createdAt: Date(timeIntervalSince1970: 123_457),
-      deviceID: "test-device"
-    )
-    try storage.insert(unpinned)
-    try storage.insert(pinned)
-    _ = try storage.createPinboard(name: "Saved", colorIndex: 0, containing: [pinned.id])
-
-    try storage.deleteItems(ids: [unpinned.id, pinned.id])
-
-    #expect(try storage.count() == 0)
-  }
-
-  @Test func reopensCurrentSchemaWithoutChangingData() throws {
+  @Test func persistsItemsAndBlobsAcrossStorageReopen() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
     let databaseURL = directory.appendingPathComponent("history.sqlite")
-    let storage = try SQLiteStorage(path: databaseURL.path)
-    let item = makeItem()
-    try storage.insert(item)
+    let older = ClipboardItem(
+      contentType: .text,
+      contentData: Data("older payload".utf8),
+      searchText: "older searchable text",
+      sourceAppBundleID: "com.example.writer",
+      sourceAppName: "Writer",
+      createdAt: Date(timeIntervalSince1970: 100),
+      deviceID: "Older Mac",
+      metadata: ["kind": "note"]
+    )
+    let newer = ClipboardItem(
+      contentType: .image,
+      contentData: Data([0x89, 0x50, 0x4E, 0x47]),
+      searchText: "newer searchable text",
+      sourceAppBundleID: "com.example.images",
+      sourceAppName: "Images",
+      createdAt: Date(timeIntervalSince1970: 200),
+      deviceID: "Newer Mac",
+      metadata: ["kind": "screenshot"]
+    )
+    do {
+      let storage = try SQLiteStorage(path: databaseURL.path)
+      try storage.insert(older)
+      try storage.insert(newer)
+    }
 
     let reopened = try SQLiteStorage(path: databaseURL.path)
-
-    #expect(try reopened.count() == 1)
-    #expect(try reopened.fetchHistoryItems().first?.id == item.id)
+    let fetched = try reopened.fetchHistoryItems()
+    #expect(fetched.map(\.id) == [newer.id, older.id])
+    let fetchedNewer = try #require(fetched.first)
+    #expect(fetchedNewer.contentType == newer.contentType)
+    #expect(fetchedNewer.contentData == newer.contentData)
+    #expect(fetchedNewer.searchText == newer.searchText)
+    #expect(fetchedNewer.sourceAppBundleID == newer.sourceAppBundleID)
+    #expect(fetchedNewer.sourceAppName == newer.sourceAppName)
+    #expect(fetchedNewer.createdAt == newer.createdAt)
+    #expect(fetchedNewer.deviceID == newer.deviceID)
+    #expect(fetchedNewer.metadata == newer.metadata)
+    let fetchedOlder = try #require(fetched.last)
+    #expect(fetchedOlder.contentType == older.contentType)
+    #expect(fetchedOlder.contentData == older.contentData)
+    #expect(fetchedOlder.searchText == older.searchText)
+    #expect(fetchedOlder.sourceAppBundleID == older.sourceAppBundleID)
+    #expect(fetchedOlder.sourceAppName == older.sourceAppName)
+    #expect(fetchedOlder.createdAt == older.createdAt)
+    #expect(fetchedOlder.deviceID == older.deviceID)
+    #expect(fetchedOlder.metadata == older.metadata)
   }
 
   @Test func repairsMissingFTSIndexRowsBeforeMovedItemDeletion() async throws {
@@ -115,7 +120,7 @@ struct SQLiteStorageTests {
     #expect(try reopened.fetchPinboardItems(pinboardID: pinboard.id).isEmpty)
   }
   @Test func duplicateContentKeepsOneEntryAndBumpsTimestamp() throws {
-    let (storage, _) = try makeStorage()
+    let storage = try makeStorage()
     let original = makeItem()
     try storage.insert(original)
 

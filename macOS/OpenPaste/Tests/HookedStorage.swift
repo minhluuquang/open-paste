@@ -1,44 +1,29 @@
 import Foundation
 import OpenPasteCore
 
-/// Thread-safe read counts for panel coordination and cache tests.
-struct StorageReadCounts: Equatable, Sendable {
-    var history = 0
-    var pinboards = 0
-    var pinboardItems = 0
-    var search = 0
-    var searchFilters = 0
-}
-
-/// Counts storage reads while forwarding every operation to a real isolated storage service.
-final class CountingStorage: StorageServicing, @unchecked Sendable {
+/// Injects narrow storage read hooks while forwarding operations to real storage.
+final class HookedStorage: StorageServicing, @unchecked Sendable {
     private let base: any StorageServicing
     private let beforeHistoryRead: (@Sendable () throws -> Void)?
+    private let beforeSearchRead: (@Sendable () throws -> Void)?
     private let beforePinboardItemsRead: (@Sendable (UUID) throws -> Void)?
     private let afterPinboardItemsRead: (@Sendable (UUID) -> Void)?
-    private let beforeSearchFilterRead: (@Sendable () throws -> Void)?
     private let afterSearchFilterRead: (@Sendable () -> Void)?
-    private let lock = NSLock()
-    private var readCounts = StorageReadCounts()
 
     init(
         base: any StorageServicing,
         beforeHistoryRead: (@Sendable () throws -> Void)? = nil,
+        beforeSearchRead: (@Sendable () throws -> Void)? = nil,
         beforePinboardItemsRead: (@Sendable (UUID) throws -> Void)? = nil,
         afterPinboardItemsRead: (@Sendable (UUID) -> Void)? = nil,
-        beforeSearchFilterRead: (@Sendable () throws -> Void)? = nil,
         afterSearchFilterRead: (@Sendable () -> Void)? = nil
     ) {
         self.base = base
         self.beforeHistoryRead = beforeHistoryRead
+        self.beforeSearchRead = beforeSearchRead
         self.beforePinboardItemsRead = beforePinboardItemsRead
         self.afterPinboardItemsRead = afterPinboardItemsRead
-        self.beforeSearchFilterRead = beforeSearchFilterRead
         self.afterSearchFilterRead = afterSearchFilterRead
-    }
-
-    var counts: StorageReadCounts {
-        lock.withLock { readCounts }
     }
 
     @discardableResult
@@ -51,13 +36,11 @@ final class CountingStorage: StorageServicing, @unchecked Sendable {
     }
 
     func search(_ request: ClipboardSearchRequest) async throws -> [ClipboardSearchResult] {
-        increment(\.search)
+        try beforeSearchRead?()
         return try await base.search(request)
     }
 
     func fetchSearchFilterOptions() throws -> ClipboardSearchFilterOptions {
-        try beforeSearchFilterRead?()
-        increment(\.searchFilters)
         let options = try base.fetchSearchFilterOptions()
         afterSearchFilterRead?()
         return options
@@ -65,7 +48,6 @@ final class CountingStorage: StorageServicing, @unchecked Sendable {
 
     func fetchHistoryItems() throws -> [ClipboardItem] {
         try beforeHistoryRead?()
-        increment(\.history)
         return try base.fetchHistoryItems()
     }
 
@@ -78,13 +60,11 @@ final class CountingStorage: StorageServicing, @unchecked Sendable {
     }
 
     func fetchPinboards() throws -> [Pinboard] {
-        increment(\.pinboards)
-        return try base.fetchPinboards()
+        try base.fetchPinboards()
     }
 
     func fetchPinboardItems(pinboardID: UUID) throws -> [ClipboardItem] {
         try beforePinboardItemsRead?(pinboardID)
-        increment(\.pinboardItems)
         let items = try base.fetchPinboardItems(pinboardID: pinboardID)
         afterPinboardItemsRead?(pinboardID)
         return items
@@ -120,11 +100,5 @@ final class CountingStorage: StorageServicing, @unchecked Sendable {
 
     func count() throws -> Int {
         try base.count()
-    }
-
-    private func increment(_ keyPath: WritableKeyPath<StorageReadCounts, Int>) {
-        lock.withLock {
-            readCounts[keyPath: keyPath] += 1
-        }
     }
 }

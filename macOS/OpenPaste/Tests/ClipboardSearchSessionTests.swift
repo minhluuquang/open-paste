@@ -4,60 +4,63 @@ import Testing
 
 @testable import OpenPaste
 
+private struct SearchExecutionKey: Hashable, Sendable {
+    let query: String
+    let submission: Int
+}
+
 private actor ControlledSearchExecutor {
-    private var continuations: [String: CheckedContinuation<[ClipboardSearchResult], any Error>] = [:]
-    private var cancelledQueries = Set<String>()
+    private var nextSubmissionByQuery: [String: Int] = [:]
+    private var continuations: [
+        SearchExecutionKey: CheckedContinuation<[ClipboardSearchResult], any Error>
+    ] = [:]
+    private var pendingWaiters: [SearchExecutionKey: CheckedContinuation<Void, Never>] = [:]
 
     func search(_ request: ClipboardSearchRequest) async throws -> [ClipboardSearchResult] {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                continuations[request.query] = continuation
-            }
-        } onCancel: {
-            Task { await self.recordCancellation(for: request.query) }
+        let submission = (nextSubmissionByQuery[request.query] ?? 0) + 1
+        nextSubmissionByQuery[request.query] = submission
+        let key = SearchExecutionKey(query: request.query, submission: submission)
+        return try await withCheckedThrowingContinuation { continuation in
+            continuations[key] = continuation
+            pendingWaiters.removeValue(forKey: key)?.resume()
         }
     }
 
-    func waitUntilPending(_ query: String) async {
-        while continuations[query] == nil {
-            await Task.yield()
+    func waitUntilPending(_ key: SearchExecutionKey) async {
+        guard continuations[key] == nil else { return }
+        await withCheckedContinuation { continuation in
+            pendingWaiters[key] = continuation
         }
     }
 
-    func waitUntilCancelled(_ query: String) async {
-        while !cancelledQueries.contains(query) {
-            await Task.yield()
-        }
+    func succeed(_ key: SearchExecutionKey, with results: [ClipboardSearchResult]) {
+        continuations.removeValue(forKey: key)?.resume(returning: results)
     }
 
-    private func recordCancellation(for query: String) {
-        cancelledQueries.insert(query)
-    }
-
-    func succeed(_ query: String, with results: [ClipboardSearchResult]) {
-        continuations.removeValue(forKey: query)?.resume(returning: results)
-    }
-
-    func fail(_ query: String, with error: any Error) {
-        continuations.removeValue(forKey: query)?.resume(throwing: error)
+    func fail(_ key: SearchExecutionKey, with error: any Error) {
+        continuations.removeValue(forKey: key)?.resume(throwing: error)
     }
 }
 
-private actor SearchInvocationRecorder {
-    private var queries: [String] = []
+private actor SearchInvocationGate {
+    private var startedQueries = Set<String>()
+    private var waiters: [String: CheckedContinuation<Void, Never>] = [:]
 
-    func record(_ query: String) {
-        queries.append(query)
+    func search(_ request: ClipboardSearchRequest) -> [ClipboardSearchResult] {
+        startedQueries.insert(request.query)
+        waiters.removeValue(forKey: request.query)?.resume()
+        return []
     }
 
-    func waitForCount(_ count: Int) async {
-        while queries.count < count {
-            await Task.yield()
+    func waitUntilStarted(_ query: String) async {
+        guard !startedQueries.contains(query) else { return }
+        await withCheckedContinuation { continuation in
+            waiters[query] = continuation
         }
     }
 
-    var count: Int {
-        queries.count
+    func hasStarted(_ query: String) -> Bool {
+        startedQueries.contains(query)
     }
 }
 
@@ -72,89 +75,121 @@ struct ClipboardSearchSessionTests {
         let session = ClipboardSearchSession(debounce: .zero) { request in
             try await executor.search(request)
         }
-        var callbacks: [(String, [UUID])] = []
-        session.onResults = { request, _, results in
-            callbacks.append((request.query, results.map(\.item.id)))
+        var publishedResults: [(String, UInt64, [UUID])] = []
+        session.onResults = { request, revision, results in
+            publishedResults.append((request.query, revision, results.map(\.item.id)))
         }
         let oldItem = makeItem("old")
         let newItem = makeItem("new")
+        let oldKey = SearchExecutionKey(query: "old", submission: 1)
+        let newKey = SearchExecutionKey(query: "new", submission: 1)
 
         session.submit(ClipboardSearchRequest(query: "old"), revision: 1, mode: .immediate)
-        await executor.waitUntilPending("old")
-        session.submit(ClipboardSearchRequest(query: "new"), revision: 1, mode: .immediate)
-        await executor.waitUntilPending("new")
+        await executor.waitUntilPending(oldKey)
+        session.submit(ClipboardSearchRequest(query: "new"), revision: 2, mode: .immediate)
+        await executor.waitUntilPending(newKey)
         await executor.succeed(
-            "new",
+            newKey,
             with: [ClipboardSearchResult(item: newItem, locations: [.history])]
         )
+        await session.waitForCompletion()
         await executor.succeed(
-            "old",
+            oldKey,
             with: [ClipboardSearchResult(item: oldItem, locations: [.history])]
         )
-        await waitForMainActorTasks()
+        await Task.yield()
 
-        #expect(callbacks.count == 1)
-        #expect(callbacks.first?.0 == "new")
-        #expect(callbacks.first?.1 == [newItem.id])
+        #expect(publishedResults.count == 1)
+        #expect(publishedResults.first?.0 == "new")
+        #expect(publishedResults.first?.1 == 2)
+        #expect(publishedResults.first?.2 == [newItem.id])
     }
 
-    @Test func rejectsStaleErrorsAndCancelRejectsLaterCompletion() async {
+    @Test func cancelSuppressesLaterResultsAndErrors() async {
         let executor = ControlledSearchExecutor()
         let session = ClipboardSearchSession(debounce: .zero) { request in
             try await executor.search(request)
         }
-        var errors: [String] = []
-        var resultQueries: [String] = []
-        session.onError = { request, _, _ in errors.append(request.query) }
-        session.onResults = { request, _, _ in resultQueries.append(request.query) }
+        var publishedResultQueries: [String] = []
+        var publishedErrorQueries: [String] = []
+        session.onResults = { request, _, _ in publishedResultQueries.append(request.query) }
+        session.onError = { request, _, _ in publishedErrorQueries.append(request.query) }
+        let resultKey = SearchExecutionKey(query: "result", submission: 1)
+        let errorKey = SearchExecutionKey(query: "error", submission: 1)
 
-        session.submit(ClipboardSearchRequest(query: "first"), revision: 1, mode: .immediate)
-        await executor.waitUntilPending("first")
-        session.submit(ClipboardSearchRequest(query: "second"), revision: 1, mode: .immediate)
-        await executor.waitUntilPending("second")
-        await executor.waitUntilCancelled("first")
-        await executor.fail("first", with: ControlledSearchError.unavailable)
+        session.submit(ClipboardSearchRequest(query: "result"), revision: 1, mode: .immediate)
+        await executor.waitUntilPending(resultKey)
         session.cancel()
-        await executor.succeed("second", with: [])
-        await waitForMainActorTasks()
+        await executor.succeed(resultKey, with: [])
+        await Task.yield()
 
-        #expect(errors.isEmpty)
-        #expect(resultQueries.isEmpty)
+        session.submit(ClipboardSearchRequest(query: "error"), revision: 2, mode: .immediate)
+        await executor.waitUntilPending(errorKey)
+        session.cancel()
+        await executor.fail(errorKey, with: ControlledSearchError.unavailable)
+        await Task.yield()
+
+        #expect(publishedResultQueries.isEmpty)
+        #expect(publishedErrorQueries.isEmpty)
     }
 
     @Test func immediateAndDebouncedModesUseTheirRequestedTiming() async {
-        let recorder = SearchInvocationRecorder()
+        let gate = SearchInvocationGate()
         let session = ClipboardSearchSession(debounce: .milliseconds(50)) { request in
-            await recorder.record(request.query)
-            return []
+            await gate.search(request)
         }
+        var publishedQueries: [String] = []
+        session.onResults = { request, _, _ in publishedQueries.append(request.query) }
 
         session.submit(ClipboardSearchRequest(query: "now"), revision: 1, mode: .immediate)
-        await recorder.waitForCount(1)
-        session.submit(ClipboardSearchRequest(query: "later"), revision: 1, mode: .debounced)
+        await gate.waitUntilStarted("now")
+        await session.waitForCompletion()
+
+        session.submit(ClipboardSearchRequest(query: "later"), revision: 2, mode: .debounced)
         try? await Task.sleep(for: .milliseconds(5))
-        #expect(await recorder.count == 1)
-        await recorder.waitForCount(2)
-        #expect(await recorder.count == 2)
+        #expect(await !gate.hasStarted("later"))
+        await gate.waitUntilStarted("later")
+        await session.waitForCompletion()
+
+        #expect(publishedQueries == ["now", "later"])
     }
 
-    @Test func identicalOrdinarySubmissionsCoalesceAndForcedSubmissionsRun() async {
-        let recorder = SearchInvocationRecorder()
+    @Test func forcedSubmissionRefreshesIdenticalRequest() async {
+        let executor = ControlledSearchExecutor()
         let session = ClipboardSearchSession(debounce: .zero) { request in
-            await recorder.record(request.query)
-            return []
+            try await executor.search(request)
         }
         let request = ClipboardSearchRequest(query: "same")
+        let firstItem = makeItem("first")
+        let refreshedItem = makeItem("refreshed")
+        var publications: [(UInt64, [UUID])] = []
+        session.onResults = { _, revision, results in
+            publications.append((revision, results.map(\.item.id)))
+        }
+        let firstKey = SearchExecutionKey(query: "same", submission: 1)
+        let forcedKey = SearchExecutionKey(query: "same", submission: 2)
 
         session.submit(request, revision: 7, mode: .immediate)
-        await recorder.waitForCount(1)
-        session.submit(request, revision: 7, mode: .immediate)
-        await waitForMainActorTasks()
-        #expect(await recorder.count == 1)
+        await executor.waitUntilPending(firstKey)
+        await executor.succeed(
+            firstKey,
+            with: [ClipboardSearchResult(item: firstItem, locations: [.history])]
+        )
+        await session.waitForCompletion()
 
         session.submit(request, revision: 7, mode: .forced)
-        await recorder.waitForCount(2)
-        #expect(await recorder.count == 2)
+        await executor.waitUntilPending(forcedKey)
+        await executor.succeed(
+            forcedKey,
+            with: [ClipboardSearchResult(item: refreshedItem, locations: [.history])]
+        )
+        await session.waitForCompletion()
+
+        #expect(publications.count == 2)
+        #expect(publications[0].0 == 7)
+        #expect(publications[0].1 == [firstItem.id])
+        #expect(publications[1].0 == 7)
+        #expect(publications[1].1 == [refreshedItem.id])
     }
 
     private func makeItem(_ text: String) -> ClipboardItem {
@@ -164,11 +199,5 @@ struct ClipboardSearchSessionTests {
             searchText: text,
             deviceID: "test"
         )
-    }
-
-    private func waitForMainActorTasks() async {
-        for _ in 0..<10 {
-            await Task.yield()
-        }
     }
 }

@@ -110,7 +110,7 @@ struct PasteService {
         return hex(red: resolved.redComponent, green: resolved.greenComponent, blue: resolved.blueComponent)
     }
 
-    static func hex(red: CGFloat, green: CGFloat, blue: CGFloat) -> String {
+    private static func hex(red: CGFloat, green: CGFloat, blue: CGFloat) -> String {
         String(
             format: "#%02X%02X%02X",
             Int((red * 255).rounded()),

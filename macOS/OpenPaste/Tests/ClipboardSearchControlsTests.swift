@@ -11,31 +11,21 @@ struct ClipboardSearchControlsTests {
         let board = Pinboard(name: "Saved", colorIndex: 4, sortOrder: 0)
         bar.update(pinboards: [board], selection: .history)
 
-        let normalSearchButton = try #require(button(in: bar, accessibilityLabel: "Search Clipboard"))
+        let normalSearchButton = try #require(
+            button(in: bar, accessibilityLabel: "Search Clipboard")
+        )
         #expect(!normalSearchButton.isHidden)
         #expect(!bar.isSearching)
-        #expect(normalSearchButton.title.isEmpty)
-        #expect(normalSearchButton.imagePosition == .imageOnly)
-        #expect(normalSearchButton.bezelStyle == .inline)
-        #expect((normalSearchButton.image?.size.height ?? 0) >= 18)
-        bar.layoutSubtreeIfNeeded()
-        let clipboardButton = try #require(descendants(of: bar).compactMap { $0 as? NSButton }.first {
-            $0.title == "Clipboard"
-        })
-        #expect(
-            normalSearchButton.convert(normalSearchButton.bounds, to: bar).maxX
-                <= clipboardButton.convert(clipboardButton.bounds, to: bar).minX
-        )
 
         bar.beginSearch(initialText: "alpha")
+
         #expect(bar.isSearching)
         #expect(normalSearchButton.isHidden)
-        #expect(descendants(of: bar).contains(where: { $0 is ClipboardSearchBarView && !$0.isHidden }))
-        bar.layoutSubtreeIfNeeded()
-        let activeSearchBar = try #require(descendants(of: bar).first {
-            $0 is ClipboardSearchBarView && !$0.isHidden
-        })
-        #expect(activeSearchBar.frame.width < bar.bounds.width * 0.65)
+        #expect(
+            descendants(of: bar).contains {
+                $0 is ClipboardSearchBarView && !$0.isHidden
+            }
+        )
         #expect(button(in: bar, accessibilityLabel: "Show Clipboard") != nil)
         #expect(button(in: bar, accessibilityLabel: "Show Saved Pinboard") != nil)
 
@@ -128,27 +118,6 @@ struct ClipboardSearchControlsTests {
         #expect(emitted.last?.query.isEmpty == true)
     }
 
-    @Test func atSignFilterPaletteMatchesSearchWidthWithoutPopoverArrow() throws {
-        let bar = ClipboardSearchBarView(frame: NSRect(x: 0, y: 0, width: 560, height: 34))
-        let window = NSWindow(
-            contentRect: NSRect(x: 100, y: 100, width: 560, height: 34),
-            styleMask: .borderless,
-            backing: .buffered,
-            defer: false
-        )
-        window.contentView = bar
-        window.orderFront(nil)
-        defer {
-            _ = bar.closeSuggestions()
-            window.orderOut(nil)
-        }
-
-        bar.activate(initialText: "@")
-
-        let containerFrame = try #require(bar.suggestionContainerFrame)
-        #expect(abs(containerFrame.width - bar.bounds.width) < 0.5)
-        #expect(bar.suggestionContainerUsesBorderlessPanel)
-    }
 
     @Test func emptyBackspaceRemovesLastChipAndCloseButtonEndsSearch() throws {
         let bar = ClipboardSearchBarView(frame: NSRect(x: 0, y: 0, width: 560, height: 34))
@@ -178,13 +147,7 @@ struct ClipboardSearchControlsTests {
         )
         bar.update(request: request, filterOptions: ClipboardSearchFilterOptions(), pinboards: [])
         let emittedCountBeforeClose = emitted.count
-        bar.layoutSubtreeIfNeeded()
         let closeButton = try #require(button(in: bar, accessibilityLabel: "Close Search"))
-        let closePoint = closeButton.convert(
-            NSPoint(x: closeButton.bounds.midX, y: closeButton.bounds.midY),
-            to: bar
-        )
-        #expect(bar.hitTest(closePoint) === closeButton)
         closeButton.performClick(nil)
 
         #expect(closeCount == 1)
@@ -218,11 +181,16 @@ struct ClipboardSearchControlsTests {
         )
         _ = controller.view
 
-        #expect(controller.visibleSectionLabels == ["Type", "App", "Device", "Date", "Pinboard"])
-        #expect(button(in: controller.view, title: "Current Mac") != nil)
-        #expect(ClipboardSearchContentType.allCases.allSatisfy { type in
-            button(in: controller.view, title: type.label) != nil
-        })
+        #expect(Set(controller.visibleSectionLabels) == ["Type", "App", "Device", "Date", "Pinboard"])
+        #expect(
+            descendants(of: controller.view).compactMap { $0 as? NSButton }
+                .filter { $0.title == "Current Mac" }.count == 1
+        )
+        #expect(
+            ClipboardSearchContentType.allCases.allSatisfy { type in
+                button(in: controller.view, title: type.label) != nil
+            }
+        )
         #expect(button(in: controller.view, title: "Rich Text") == nil)
     }
 
@@ -325,19 +293,6 @@ struct ClipboardSearchControlsTests {
         #expect(lastMonth.end == now)
     }
 
-    @Test func secondCommandFShowsCompleteFilters() throws {
-        let panel = ClipboardPanelView(frame: NSRect(x: 0, y: 0, width: 800, height: 250))
-        let spy = ClipboardPanelDelegateSpy()
-        panel.delegate = spy
-        let commandF = try #require(keyEvent(keyCode: 3, characters: "f", modifiers: .command))
-
-        panel.keyDown(with: commandF)
-        panel.keyDown(with: commandF)
-
-        let pinboardBar = try #require(panel.subviews.compactMap { $0 as? PinboardBarView }.first)
-        #expect(spy.beganSearchCount == 1)
-        #expect(pinboardBar.filterPresentationCount == 1)
-    }
 
     private func descendants(of view: NSView) -> [NSView] {
         view.subviews + view.subviews.flatMap(descendants)

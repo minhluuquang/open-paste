@@ -11,6 +11,7 @@ private struct CachedSearchResult {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: PanelWindowController?
     private var statusBarItem: NSStatusItem?
+    private var statusBarMenu: NSMenu?
     private var pipeline: CapturePipeline?
     private var observer: PasteboardObserving?
     private var clipboardLibrary: ClipboardLibraryService?
@@ -49,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
         self.panelController = panelController
         panelController?.panelView.delegate = self
+        panelController?.onPanelDidRequestDismiss = { [weak self] in self?.dismissPanel() }
         let clipboardLibrary = ClipboardLibraryService(storage: storage)
         self.clipboardLibrary = clipboardLibrary
         let searchSession = ClipboardSearchSession { request in
@@ -85,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController = PanelWindowController()
         }
         panelController?.panelView.delegate = self
+        panelController?.onPanelDidRequestDismiss = { [weak self] in self?.dismissPanel() }
         setupStatusBarItem()
         setupMainMenu()
         registerHotKeys()
@@ -94,8 +97,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = buildStatusBarMenu()
         item.button?.image = Self.activeStatusIcon
-        item.menu = buildStatusBarMenu()
+        item.button?.target = self
+        item.button?.action = #selector(handleStatusBarItemClick(_:))
+        item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        statusBarMenu = menu
         statusBarItem = item
     }
 
@@ -128,6 +135,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         )
         return menu
+    }
+    @objc private func handleStatusBarItemClick(_ sender: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseDown {
+            statusBarMenu?.popUp(
+                positioning: nil,
+                at: NSPoint(x: sender.bounds.minX, y: sender.bounds.maxY),
+                in: sender
+            )
+            return
+        }
+        togglePanel(sender)
     }
 
     private func setupMainMenu() {
@@ -200,11 +218,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePanel(_ sender: Any?) {
         if panelController?.window?.isVisible == true {
-            cancelPanelRefresh()
-            panelController?.dismissPanel()
+            dismissPanel()
         } else {
             showPanel(nil)
         }
+    }
+
+    private func dismissPanel() {
+        cancelPanelRefresh()
+        panelController?.dismissPanel()
     }
 
     func showPanel(_ sender: Any?) {
@@ -660,8 +682,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatus(forPaused paused: Bool) {
         statusBarItem?.button?.image = paused ? Self.pausedStatusIcon : Self.activeStatusIcon
-        if let menu = statusBarItem?.menu,
-           let pauseItem = menu.items.first(where: { $0.action == #selector(toggleCapture(_:)) }) {
+        if let pauseItem = statusBarMenu?.items.first(
+            where: { $0.action == #selector(toggleCapture(_:)) }
+        ) {
             pauseItem.title = paused ? "Resume Capture" : "Pause Capture"
         }
     }
@@ -725,8 +748,7 @@ extension AppDelegate: ClipboardPanelViewDelegate {
     }
 
     func clipboardPanelViewDidRequestDismiss(_ view: ClipboardPanelView) {
-        cancelPanelRefresh()
-        panelController?.dismissPanel()
+        dismissPanel()
     }
 
     func clipboardPanelView(_ view: ClipboardPanelView, didActivate item: ClipboardItem) {

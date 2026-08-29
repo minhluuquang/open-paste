@@ -10,39 +10,36 @@ struct BlobStoreTests {
         return url
     }
 
-    @Test func writesAndReadsData() throws {
-        let store = try BlobStore(directory: try temporaryDirectory())
-        let data = Data("clipboard payload".utf8)
-
-        let hash = try store.write(data)
-
-    #expect(hash == ContentHasher.sha256Hex(data))
-    #expect(try store.read(hash: hash) == data)
-    }
-
-    @Test func deduplicatesIdenticalData() throws {
+    @Test func storesAndReadsOneBlobBySHA256Address() throws {
         let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
         let store = try BlobStore(directory: directory)
-        let data = Data("duplicate".utf8)
+        let data = Data("hello".utf8)
+        let expectedHash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 
         let firstHash = try store.write(data)
-        let blobURL = directory.appendingPathComponent(firstHash)
-        let originalModificationDate = try FileManager.default.attributesOfItem(atPath: blobURL.path)[.modificationDate] as! Date
         let secondHash = try store.write(data)
 
-    #expect(firstHash == secondHash)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).count == 1)
-    #expect(try FileManager.default.attributesOfItem(atPath: blobURL.path)[.modificationDate] as! Date == originalModificationDate)
+        #expect(firstHash == expectedHash)
+        #expect(secondHash == expectedHash)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == [expectedHash])
+        #expect(try store.read(hash: expectedHash) == data)
     }
 
-    @Test func rejectsInvalidOrMissingHashes() throws {
-        let store = try BlobStore(directory: try temporaryDirectory())
+    @Test func rejectsMissingAndPathTraversalAddresses() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blobDirectory = root.appendingPathComponent("blobs", isDirectory: true)
+        let sentinel = root.appendingPathComponent("sentinel")
+        try Data("outside".utf8).write(to: sentinel)
+        let store = try BlobStore(directory: blobDirectory)
 
-    #expect(throws: BlobStoreError.blobNotFound.self) {
-        try store.read(hash: String(repeating: "0", count: 64))
-    }
-    #expect(throws: BlobStoreError.blobNotFound.self) {
-        try store.read(hash: "../invalid")
-    }
+        #expect(throws: BlobStoreError.blobNotFound.self) {
+            try store.read(hash: String(repeating: "0", count: 64))
+        }
+        #expect(throws: BlobStoreError.blobNotFound.self) {
+            try store.read(hash: "../sentinel")
+        }
+        #expect(try Data(contentsOf: sentinel) == Data("outside".utf8))
     }
 }

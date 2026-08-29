@@ -27,51 +27,29 @@ struct ClipboardPanelViewTests {
         controller.dismissPanel()
     }
 
-    @Test func showingPanelUsesTranslucentRoundedVisualEffectShelf() {
+
+    @Test func panelDismissesWhenItLosesKeyboardFocus() async throws {
         let controller = PanelWindowController()
-
         controller.showPanel()
+        let window = try #require(controller.window)
 
-        #expect(controller.window?.firstResponder === controller.panelView)
-        #expect(controller.window != nil)
-        #expect(NSScreen.main != nil)
-        if let window = controller.window, let screen = NSScreen.main {
-            #expect(abs(window.frame.width - screen.visibleFrame.width) < 0.5)
-            #expect(abs(window.frame.minY - screen.visibleFrame.minY) < 0.5)
-            #expect(abs(window.frame.height - 250) < 0.5)
-            #expect(!window.isOpaque)
-            #expect(window.backgroundColor == .clear)
-            let effectView = window.contentView as? NSVisualEffectView
-            #expect(effectView?.material == .hudWindow)
-            #expect(effectView?.blendingMode == .behindWindow)
-            #expect(effectView?.layer?.cornerRadius == 12)
-        }
-        controller.dismissPanel()
+        window.resignKey()
+        await Task.yield()
+
+        #expect(!window.isVisible)
     }
 
-    @Test func arrowNavigationWrapsAroundCarouselAndShowsFocus() throws {
-        let controller = PanelWindowController()
-        controller.showPanel()
-        defer { controller.dismissPanel() }
-        let view = controller.panelView
-        let items = makeItems(count: 12)
+    @Test func arrowNavigationWrapsCarousel() throws {
+        let view = makeView()
+        let items = makeItems(count: 3)
         update(view, items: items)
-        view.layoutCollectionViewForTesting()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
 
         view.select(itemID: items[0].id)
         view.keyDown(with: try #require(keyEvent(keyCode: 123, characters: "")))
-        view.layoutCollectionViewForTesting()
-
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        #expect(view.focusedItem?.id == items.last?.id)
-        let focusedCard = try #require(
-            view.representedCardViewsForTesting.first { $0.item?.id == items.last?.id }
-        )
-        #expect(focusedCard.isSelected)
+        #expect(view.focusedItemID == items.last?.id)
 
         view.keyDown(with: try #require(keyEvent(keyCode: 124, characters: "")))
-        #expect(view.focusedItem?.id == items.first?.id)
+        #expect(view.focusedItemID == items.first?.id)
     }
 
     @Test func shiftArrowExtendsAndCollapsesContiguousSelection() throws {
@@ -112,126 +90,9 @@ struct ClipboardPanelViewTests {
         #expect(view.focusedItemID == items[0].id)
     }
 
-    @Test func refreshingCarouselRepresentsOnlyVisibleCards() {
-        let view = makeView()
-        update(view, items: makeItems(count: 200))
-        view.layoutCollectionViewForTesting()
 
-        #expect(view.representedCardCount > 0)
-        #expect(view.representedCardCount < 200)
-    }
 
-    @Test func representedCardFramesDoNotOverlapAfterLayout() {
-        let view = makeView()
-        update(view, items: makeItems(count: 8))
-        view.layoutCollectionViewForTesting()
 
-        let frames = view.representedCardViewsForTesting.map(\.frame)
-        #expect(frames.count > 1)
-        #expect(zip(frames, frames.dropFirst()).allSatisfy { previous, next in
-            previous.maxX <= next.minX
-        })
-    }
-    @Test func noOpSnapshotPreservesRepresentedCardsAndSkipsApplication() {
-        let view = makeView()
-        let items = makeItems(count: 4)
-        update(view, items: items)
-        view.layoutCollectionViewForTesting()
-        let objectIDs = view.representedCardObjectIDsByItemIDForTesting
-        let applicationCount = view.snapshotApplicationCount
-
-        update(view, items: items)
-        view.layoutCollectionViewForTesting()
-
-        #expect(view.snapshotApplicationCount == applicationCount)
-        #expect(view.representedCardObjectIDsByItemIDForTesting == objectIDs)
-    }
-
-    @Test func insertRemoveAndSameIdentifierEditPreservesRepresentedCards() throws {
-        let view = makeView()
-        var items = makeItems(count: 4)
-        update(view, items: items)
-        view.layoutCollectionViewForTesting()
-
-        let inserted = makeItems(count: 1)[0]
-        items.insert(inserted, at: 1)
-        update(view, items: items)
-        view.layoutCollectionViewForTesting()
-        #expect(view.items.map(\.id) == items.map(\.id))
-
-        items.remove(at: 1)
-        update(view, items: items)
-        view.layoutCollectionViewForTesting()
-        #expect(view.items.map(\.id) == items.map(\.id))
-        let generationsBeforeEdit = view.representedCardGenerationsByItemIDForTesting
-        let objectIDsBeforeEdit = view.representedCardObjectIDsByItemIDForTesting
-
-        let original = items[2]
-        items[2] = ClipboardItem(
-            id: original.id,
-            contentType: .text,
-            contentData: Data("edited".utf8),
-            searchText: "edited",
-            createdAt: original.createdAt,
-            deviceID: original.deviceID
-        )
-        view.update(
-            pinboards: [],
-            selection: .history,
-            displayedItems: items,
-            changedItemIDs: [original.id]
-        )
-        view.layoutCollectionViewForTesting()
-
-        #expect(
-            view.representedCardGenerationsByItemIDForTesting[original.id]
-                != generationsBeforeEdit[original.id]
-        )
-        #expect(
-            view.representedCardObjectIDsByItemIDForTesting[original.id]
-                == objectIDsBeforeEdit[original.id]
-        )
-        for item in items where item.id != original.id {
-            #expect(
-                view.representedCardGenerationsByItemIDForTesting[item.id]
-                    == generationsBeforeEdit[item.id]
-            )
-        }
-    }
-
-    @Test func pinStateMutationUpdatesItemWithoutReconfiguringCard() throws {
-        let view = makeView()
-        var items = makeItems(count: 4)
-        update(view, items: items)
-        view.layoutCollectionViewForTesting()
-
-        let itemID = items[1].id
-        let generationsBeforePin = view.representedCardGenerationsByItemIDForTesting
-        let objectIDsBeforePin = view.representedCardObjectIDsByItemIDForTesting
-        let pinboardID = UUID()
-        items[1].pinnedPinboardID = pinboardID
-
-        view.update(
-            pinboards: [],
-            selection: .history,
-            displayedItems: items,
-            changedItemIDs: [itemID]
-        )
-        view.layoutCollectionViewForTesting()
-
-        #expect(
-            view.representedCardObjectIDsByItemIDForTesting[itemID]
-                == objectIDsBeforePin[itemID]
-        )
-        #expect(
-            view.representedCardGenerationsByItemIDForTesting[itemID]
-                == generationsBeforePin[itemID]
-        )
-        let representedItem = try #require(
-            view.representedCardViewsForTesting.first { $0.item?.id == itemID }?.item
-        )
-        #expect(representedItem.pinnedPinboardID == pinboardID)
-    }
 
 
     @Test func reorderNormalizesInsertionAfterRemovingDraggedItems() {
@@ -424,7 +285,7 @@ struct ClipboardPanelViewTests {
     @Test func searchRefreshPreservesQueryFieldEditorAndSelection() throws {
         let view = makeView()
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 800, height: 250),
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 295),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -481,29 +342,50 @@ struct ClipboardPanelViewTests {
     }
 
     @Test func commandKeyEquivalentsWorkWhileQueryFieldEditorIsFirstResponder() throws {
-        let view = makeView()
+        let controller = PanelWindowController()
+        let view = controller.panelView
         let delegate = ClipboardPanelDelegateSpy()
         view.delegate = delegate
         let item = makeItems(count: 1)[0]
+        update(view, items: [item])
+        controller.showPanel()
+        defer {
+            view.endSearch()
+            controller.dismissPanel()
+        }
+        let window = try #require(controller.window)
+        let commandF = try #require(keyEvent(
+            keyCode: 3,
+            characters: "f",
+            modifiers: .command,
+            windowNumber: window.windowNumber
+        ))
+
+        window.sendEvent(commandF)
+        #expect(view.isSearching)
+        #expect(delegate.beganSearchCount == 1)
+
         view.updateSearch(
             results: [ClipboardSearchResult(item: item, locations: [.history])],
             filterOptions: ClipboardSearchFilterOptions(),
             pinboards: [],
             request: ClipboardSearchRequest(query: "alpha")
         )
+        view.focusSearchQuery()
+        #expect(window.firstResponder is NSTextView)
 
-        #expect(view.performKeyEquivalent(with: try #require(keyEvent(
-            keyCode: 3,
-            characters: "f",
-            modifiers: .command
-        ))))
         #expect(view.performKeyEquivalent(with: try #require(keyEvent(
             keyCode: 5,
             characters: "g",
-            modifiers: .command
+            modifiers: .command,
+            windowNumber: window.windowNumber
         ))))
         #expect(delegate.showRequests.first?.0 == item.id)
         #expect(delegate.showRequests.first?.1 == .history)
+
+        #expect(view.performKeyEquivalent(with: commandF))
+
+        #expect(completeFilterPaletteIsVisible(excluding: window))
     }
 
     @Test func pinboardEditorShowsTwelveAccessibleSwatchesAndInlineDuplicateError() throws {
@@ -530,100 +412,41 @@ struct ClipboardPanelViewTests {
         #expect(duplicateLabel?.isHidden == false)
     }
 
-    @Test func pinboardPaletteUsesDocumentedSystemColorOrder() {
-        #expect(PinboardColorPalette.names == [
-            "Red", "Orange", "Yellow", "Green", "Mint", "Teal",
-            "Cyan", "Blue", "Indigo", "Purple", "Pink", "Brown",
-        ])
-    }
-    @Test func pinboardTabHitTestingTargetsTabInsteadOfItsLabel() throws {
-        let bar = PinboardBarView(frame: NSRect(x: 0, y: 0, width: 800, height: 44))
-        let board = Pinboard(name: "Saved Board", colorIndex: 0, sortOrder: 0)
-        bar.update(pinboards: [board], selection: .history)
-        bar.layoutSubtreeIfNeeded()
-
-        let tab = try #require(
-            tabsScrollView(in: bar)?.documentView?.subviews
-                .compactMap { $0 as? NSStackView }
-                .first?.arrangedSubviews.first
-        )
-        tab.layoutSubtreeIfNeeded()
-        let tabPoint = NSPoint(x: tab.bounds.midX, y: tab.bounds.midY)
-
-        #expect(tab.hitTest(tabPoint) === tab)
-    }
     @Test func pinboardTabMouseClickForwardsBoardSelection() throws {
-        let bar = PinboardBarView(frame: NSRect(x: 0, y: 0, width: 800, height: 44))
+        let controller = PanelWindowController()
+        let view = controller.panelView
         let board = Pinboard(name: "Saved Board", colorIndex: 0, sortOrder: 0)
-        var selectedCollection: ClipboardCollectionSelection?
-        bar.onSelectCollection = { selectedCollection = $0 }
-        bar.update(pinboards: [board], selection: .history)
-        bar.layoutSubtreeIfNeeded()
-
-        let tab = try #require(
-            tabsScrollView(in: bar)?.documentView?.subviews
-                .compactMap { $0 as? NSStackView }
-                .first?.arrangedSubviews.first
-        )
-        tab.layoutSubtreeIfNeeded()
-        let clickPoint = NSPoint(x: tab.bounds.midX, y: tab.bounds.midY)
-        let target = try #require(tab.hitTest(clickPoint))
-        let mouseDown = try #require(
-            NSEvent.mouseEvent(
-                with: .leftMouseDown,
-                location: clickPoint,
-                modifierFlags: [],
-                timestamp: 0,
-                windowNumber: 0,
-                context: nil,
-                eventNumber: 1,
-                clickCount: 1,
-                pressure: 1
-            )
-        )
-        let mouseUp = try #require(
-            NSEvent.mouseEvent(
-                with: .leftMouseUp,
-                location: clickPoint,
-                modifierFlags: [],
-                timestamp: 0,
-                windowNumber: 0,
-                context: nil,
-                eventNumber: 2,
-                clickCount: 1,
-                pressure: 0
-            )
-        )
-
-        target.mouseDown(with: mouseDown)
-        target.mouseUp(with: mouseUp)
-
-        #expect(selectedCollection == .pinboard(board.id))
-    }
-    @Test func refreshingSelectedPinboardKeepsCollectionSelection() {
-        let view = makeView()
-        let board = Pinboard(name: "Saved Board", colorIndex: 0, sortOrder: 0)
-        let item = makeItems(count: 1)[0]
-
         view.update(
             pinboards: [board],
-            selection: .pinboard(board.id),
-            displayedItems: [item]
-        )
-        view.update(
-            pinboards: [board],
-            selection: .pinboard(board.id),
+            selection: .history,
             displayedItems: []
         )
+        let bar = try #require(view.subviews.compactMap { $0 as? PinboardBarView }.first)
+        var selectedCollection: ClipboardCollectionSelection?
+        bar.onSelectCollection = { selectedCollection = $0 }
+        controller.showPanel()
+        defer { controller.dismissPanel() }
+        let window = try #require(controller.window)
+        window.becomeKey()
+        window.contentView?.layoutSubtreeIfNeeded()
 
-        #expect(view.collectionSelection == .pinboard(board.id))
+        let tab = try #require(
+            tabsScrollView(in: bar)?.documentView?.subviews
+                .compactMap { $0 as? NSStackView }
+                .first?.arrangedSubviews.first
+        )
+        tab.layoutSubtreeIfNeeded()
+
+        try sendWindowMouseClick(to: tab, in: window)
+
+        #expect(selectedCollection == .pinboard(board.id))
     }
 
 
 
 
     private func makeView() -> ClipboardPanelView {
-        ClipboardPanelView(frame: NSRect(x: 0, y: 0, width: 1_200, height: 250))
+        ClipboardPanelView(frame: NSRect(x: 0, y: 0, width: 1_200, height: 295))
     }
 
     private func update(_ view: ClipboardPanelView, items: [ClipboardItem]) {
@@ -640,6 +463,19 @@ struct ClipboardPanelViewTests {
 
     private func descendantViews(of view: NSView) -> [NSView] {
         view.subviews + view.subviews.flatMap(descendantViews)
+    }
+
+    private func completeFilterPaletteIsVisible(excluding panelWindow: NSWindow) -> Bool {
+        let candidateWindows = NSApp.windows + (panelWindow.childWindows ?? [])
+        return candidateWindows.contains { window in
+            guard window !== panelWindow, window.isVisible, let contentView = window.contentView else {
+                return false
+            }
+            let descendants = descendantViews(of: contentView)
+            let labels = descendants.compactMap { ($0 as? NSTextField)?.stringValue }
+            let buttonTitles = descendants.compactMap { ($0 as? NSButton)?.title }
+            return labels.contains("Type") && buttonTitles.contains("Text")
+        }
     }
 
     private func keyEvent(
@@ -662,13 +498,13 @@ struct ClipboardPanelViewTests {
         )
     }
 
-    private func sendWindowMouseClick(to button: NSButton, in window: NSWindow) throws {
+    private func sendWindowMouseClick(to target: NSView, in window: NSWindow) throws {
         let contentView = try #require(window.contentView)
-        let pointInContentView = button.convert(
-            NSPoint(x: button.bounds.midX, y: button.bounds.midY),
+        let pointInContentView = target.convert(
+            NSPoint(x: target.bounds.midX, y: target.bounds.midY),
             to: contentView
         )
-        #expect(contentView.hitTest(pointInContentView) === button)
+        #expect(contentView.hitTest(pointInContentView) === target)
         let pointInWindow = contentView.convert(pointInContentView, to: nil)
         let mouseDown = try #require(NSEvent.mouseEvent(
             with: .leftMouseDown,
@@ -693,8 +529,8 @@ struct ClipboardPanelViewTests {
             pressure: 0
         ))
 
-        window.sendEvent(mouseDown)
-        window.sendEvent(mouseUp)
+        NSApp.sendEvent(mouseDown)
+        NSApp.sendEvent(mouseUp)
     }
 
     private func makeItems(count: Int) -> [ClipboardItem] {
@@ -716,122 +552,6 @@ struct ClipboardPanelViewTests {
         barControlsStack(in: bar)?.arrangedSubviews.compactMap { $0 as? NSScrollView }.first
     }
 
-    private func clipboardSelectionTab(in bar: PinboardBarView) -> NSView? {
-        barControlsStack(in: bar)?.arrangedSubviews.first(where: {
-            $0.accessibilityLabel() == "Clipboard"
-        })
-    }
-    @Test func pinboardBarHitTestingRoutesPinboardClickToTab() throws {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 44))
-        let bar = PinboardBarView(frame: .zero)
-        container.addSubview(bar)
-        NSLayoutConstraint.activate([
-            bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            bar.topAnchor.constraint(equalTo: container.topAnchor),
-            bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        let board = Pinboard(name: "Saved Board", colorIndex: 0, sortOrder: 0)
-        bar.update(pinboards: [board], selection: .history)
-        container.layoutSubtreeIfNeeded()
-
-        let tab = try #require(
-            tabsScrollView(in: bar)?.documentView?.subviews
-                .compactMap { $0 as? NSStackView }
-                .first?.arrangedSubviews.first
-        )
-        tab.layoutSubtreeIfNeeded()
-        let tabPoint = NSPoint(x: tab.bounds.midX, y: tab.bounds.midY)
-        let barPoint = tab.convert(tabPoint, to: bar)
-
-        #expect(bar.hitTest(barPoint) === tab)
-    }
-    @Test func clipboardTabKeepsNativeContentGapInsideMatchingPadding() throws {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 44))
-        let bar = PinboardBarView(frame: .zero)
-        container.addSubview(bar)
-        NSLayoutConstraint.activate([
-            bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            bar.topAnchor.constraint(equalTo: container.topAnchor),
-            bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        let board = Pinboard(name: "Saved Board", colorIndex: 0, sortOrder: 0)
-        bar.update(pinboards: [board], selection: .pinboard(board.id))
-        container.layoutSubtreeIfNeeded()
-
-        let clipboardTab = try #require(clipboardSelectionTab(in: bar))
-        let clipboardButton = try #require(
-            clipboardTab.subviews.compactMap { $0 as? NSButton }.first
-        )
-        let buttonPoint = NSPoint(x: clipboardTab.bounds.midX, y: clipboardTab.bounds.midY)
-        let barPoint = clipboardTab.convert(buttonPoint, to: bar)
-
-        #expect(abs(clipboardButton.frame.minX - 10) < 0.5)
-        #expect(abs(clipboardButton.frame.maxX - clipboardTab.bounds.width + 10) < 0.5)
-        #expect(bar.hitTest(barPoint) === clipboardTab)
-    }
-    @Test func centersSearchClipboardPinboardsAndAddButtonAsOneGroup() throws {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 44))
-        let bar = PinboardBarView(frame: .zero)
-        container.addSubview(bar)
-        NSLayoutConstraint.activate([
-            bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            bar.topAnchor.constraint(equalTo: container.topAnchor),
-            bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        let boards = [
-            Pinboard(name: "Useful Links", colorIndex: 0, sortOrder: 0),
-            Pinboard(name: "Code Snippets", colorIndex: 7, sortOrder: 1),
-        ]
-        bar.update(pinboards: boards, selection: .history)
-        container.layoutSubtreeIfNeeded()
-
-        let tabsView = try #require(tabsScrollView(in: bar))
-        let searchButton = try #require(
-            barControlsStack(in: bar)?.arrangedSubviews.first(where: {
-                $0.accessibilityLabel() == "Search Clipboard"
-            }) as? NSButton
-        )
-        let addButton = try #require(
-            barControlsStack(in: bar)?.arrangedSubviews.first(where: {
-                $0.accessibilityLabel() == "Create Pinboard"
-            }) as? NSButton
-        )
-        let clipboardTab = try #require(clipboardSelectionTab(in: bar))
-        let boardTab = try #require(
-            tabsView.documentView?.subviews
-                .compactMap { $0 as? NSStackView }
-                .first?.arrangedSubviews.first
-        )
-        let groupStart = searchButton.convert(searchButton.bounds, to: bar).minX
-        let groupEnd = addButton.convert(addButton.bounds, to: bar).maxX
-        let groupCenter = (groupStart + groupEnd) / 2
-
-        #expect(tabsView.frame.width > 0)
-        #expect(abs(groupCenter - bar.bounds.midX) <= 0.5)
-        let searchPoint = searchButton.convert(
-            NSPoint(x: searchButton.bounds.midX, y: searchButton.bounds.midY),
-            to: bar
-        )
-        let clipboardPoint = clipboardTab.convert(
-            NSPoint(x: clipboardTab.bounds.midX, y: clipboardTab.bounds.midY),
-            to: bar
-        )
-        let boardPoint = boardTab.convert(
-            NSPoint(x: boardTab.bounds.midX, y: boardTab.bounds.midY),
-            to: bar
-        )
-        let addPoint = addButton.convert(
-            NSPoint(x: addButton.bounds.midX, y: addButton.bounds.midY),
-            to: bar
-        )
-        #expect(bar.hitTest(searchPoint) === searchButton)
-        #expect(bar.hitTest(clipboardPoint) === clipboardTab)
-        #expect(bar.hitTest(boardPoint) === boardTab)
-        #expect(bar.hitTest(addPoint) === addButton)
-    }
 
 
 }

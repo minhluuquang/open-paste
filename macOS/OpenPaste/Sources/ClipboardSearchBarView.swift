@@ -147,13 +147,6 @@ final class ClipboardSearchBarView: NSView, NSTextFieldDelegate {
     private var suggestionController: ClipboardSearchSuggestionViewController?
     nonisolated(unsafe) private var suggestionEventMonitor: Any?
 
-    var suggestionContainerFrame: NSRect? {
-        suggestionPanel?.frame
-    }
-
-    var suggestionContainerUsesBorderlessPanel: Bool {
-        suggestionPanel?.styleMask.contains(.borderless) == true
-    }
 
     override var acceptsFirstResponder: Bool { true }
 

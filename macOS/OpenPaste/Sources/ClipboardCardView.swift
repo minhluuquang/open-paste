@@ -21,9 +21,6 @@ final class ClipboardCardView: NSView {
     var isNeighbor = false {
         didSet { refreshAppearance() }
     }
-    var previewImageForTesting: NSImage? {
-        imagePreviewView?.image
-    }
 
     private var pendingDragEvent: NSEvent?
     private let headerView = NSView()
@@ -322,12 +319,10 @@ final class ClipboardCardView: NSView {
 
     private func refreshAppearance() {
         layer?.borderColor = NSColor.controlAccentColor.cgColor
-        layer?.borderWidth = isSelected ? 2 : 0
+        layer?.borderWidth = isSelected ? 3 : 0
         layer?.shadowOpacity = 0
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let scale: CGFloat = isSelected && !reduceMotion ? 1.03 : 1
         alphaValue = isSelected ? 1 : (isNeighbor ? 0.96 : 0.9)
-        layer?.transform = CATransform3DMakeScale(scale, scale, 1)
+        layer?.transform = CATransform3DIdentity
     }
 
     override func mouseDown(with event: NSEvent) {

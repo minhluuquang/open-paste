@@ -1,17 +1,15 @@
 import AppKit
 
-final class PanelWindowController: NSWindowController {
+final class PanelWindowController: NSWindowController, NSWindowDelegate {
     let panelView = ClipboardPanelView(frame: .zero)
-    var isCompact = false
-    private var normalHeight: CGFloat = 250
+    var onPanelDidRequestDismiss: (() -> Void)?
+    private static let fixedPanelHeight: CGFloat = 295
     private var panelWidthConstraint: NSLayoutConstraint?
-    private var compactHeightConstraint: NSLayoutConstraint?
-    private var resizeHandle: PanelResizeHandleView?
 
     init() {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 800, height: 250),
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: Self.fixedPanelHeight),
+            styleMask: [.titled, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -28,6 +26,7 @@ final class PanelWindowController: NSWindowController {
         panel.standardWindowButton(.zoomButton)?.isHidden = true
 
         super.init(window: panel)
+        panel.delegate = self
         setupContent()
     }
 
@@ -49,34 +48,22 @@ final class PanelWindowController: NSWindowController {
         panelBackground.autoresizingMask = [.width, .height]
         panelView.translatesAutoresizingMaskIntoConstraints = false
         panelBackground.addSubview(panelView)
-        let resizeHandle = PanelResizeHandleView()
-        resizeHandle.translatesAutoresizingMaskIntoConstraints = false
-        panelBackground.addSubview(resizeHandle)
         window.contentView = panelBackground
         let panelWidthConstraint = panelView.widthAnchor.constraint(equalToConstant: window.frame.width)
         panelWidthConstraint.isActive = true
         self.panelWidthConstraint = panelWidthConstraint
-        let compactHeight = panelView.heightAnchor.constraint(equalToConstant: 60)
-        compactHeight.isActive = false
-        compactHeightConstraint = compactHeight
         NSLayoutConstraint.activate([
             panelView.topAnchor.constraint(equalTo: panelBackground.topAnchor),
             panelView.leadingAnchor.constraint(equalTo: panelBackground.leadingAnchor),
             panelView.trailingAnchor.constraint(equalTo: panelBackground.trailingAnchor),
             panelView.bottomAnchor.constraint(equalTo: panelBackground.bottomAnchor),
-            resizeHandle.topAnchor.constraint(equalTo: panelBackground.topAnchor),
-            resizeHandle.leadingAnchor.constraint(equalTo: panelBackground.leadingAnchor),
-            resizeHandle.trailingAnchor.constraint(equalTo: panelBackground.trailingAnchor),
-            resizeHandle.heightAnchor.constraint(equalToConstant: 10),
         ])
-        resizeHandle.onResize = { [weak self] height in self?.resize(height: height) }
-        resizeHandle.onDoubleClick = { [weak self] in self?.toggleCompactMode() }
-        self.resizeHandle = resizeHandle
     }
 
     func showPanel() {
-        window?.makeKeyAndOrderFront(nil)
         positionOnActiveScreen()
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(panelView)
     }
 
@@ -89,68 +76,51 @@ final class PanelWindowController: NSWindowController {
         window?.orderOut(nil)
     }
 
-    func toggleCompactMode() {
-        isCompact.toggle()
-        if isCompact {
-            compactHeightConstraint?.isActive = true
-            panelView.isHidden = true
-        } else {
-            compactHeightConstraint?.isActive = false
-            panelView.isHidden = false
+    func windowDidResignKey(_ notification: Notification) {
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let panel = window,
+                  panel.isVisible,
+                  !panelOwnsKeyWindow(panel) else {
+                return
+            }
+            requestPanelDismissal()
         }
-        positionOnActiveScreen()
     }
 
-    func resize(height: CGFloat) {
-        guard let screen = window?.screen ?? NSScreen.main,
-              let frame = window?.frame else { return }
-        let maxHeight = screen.visibleFrame.height / 2
-        let newHeight = min(max(height, 60), maxHeight)
-        window?.setFrame(
-            NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: newHeight),
-            display: true
-        )
-        if !isCompact {
-            normalHeight = newHeight
+    private func requestPanelDismissal() {
+        if let onPanelDidRequestDismiss {
+            onPanelDidRequestDismiss()
+        } else {
+            dismissPanel()
         }
     }
+
+    private func panelOwnsKeyWindow(_ panel: NSWindow) -> Bool {
+        guard let keyWindow = NSApp.keyWindow, keyWindow.isKeyWindow else { return false }
+        var candidate: NSWindow? = keyWindow
+        while let window = candidate {
+            if window === panel {
+                return true
+            }
+            candidate = window.parent
+        }
+        return false
+    }
+
     private func positionOnActiveScreen() {
         guard let window, let screen = NSScreen.main else { return }
         let visibleFrame = screen.visibleFrame
-        let height = isCompact ? 60 : min(normalHeight, visibleFrame.height / 2)
+        let height = min(Self.fixedPanelHeight, visibleFrame.height)
         let width = visibleFrame.width
-        window.minSize = NSSize(width: width, height: 60)
-        window.maxSize = NSSize(width: width, height: visibleFrame.height / 2)
+        let fixedSize = NSSize(width: width, height: height)
+        window.minSize = fixedSize
+        window.maxSize = fixedSize
         panelWidthConstraint?.constant = width
         window.setFrame(
             NSRect(x: visibleFrame.minX, y: visibleFrame.minY, width: width, height: height),
             display: true
         )
-        window.setContentSize(NSSize(width: width, height: height))
-    }
-}
-
-final class PanelResizeHandleView: NSView {
-    var onResize: ((CGFloat) -> Void)?
-    var onDoubleClick: (() -> Void)?
-    private var initialMouseY: CGFloat?
-    private var initialHeight: CGFloat?
-
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .resizeUpDown)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
-            onDoubleClick?()
-            return
-        }
-        initialMouseY = NSEvent.mouseLocation.y
-        initialHeight = window?.frame.height
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let initialMouseY, let initialHeight else { return }
-        onResize?(initialHeight + NSEvent.mouseLocation.y - initialMouseY)
+        window.setContentSize(fixedSize)
     }
 }

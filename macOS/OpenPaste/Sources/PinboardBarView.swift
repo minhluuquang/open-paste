@@ -34,8 +34,6 @@ final class PinboardBarView: NSView {
     private var tabsWidthConstraint: NSLayoutConstraint?
     private var filtersPopover: NSPopover?
     private(set) var isSearching = false
-    private(set) var lastRevealedFilterCategory: ClipboardSearchFilterCategory?
-    private(set) var filterPresentationCount = 0
 
     var creationAnchorView: NSView { addButton }
 
@@ -127,8 +125,6 @@ final class PinboardBarView: NSView {
     }
 
     func showAllFilters(_ category: ClipboardSearchFilterCategory? = nil) {
-        lastRevealedFilterCategory = category
-        filterPresentationCount += 1
         filtersPopover?.close()
         let controller = ClipboardSearchFiltersViewController(
             request: searchRequest,

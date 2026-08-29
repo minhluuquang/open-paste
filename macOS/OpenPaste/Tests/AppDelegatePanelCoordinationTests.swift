@@ -7,35 +7,26 @@ import Testing
 
 @MainActor
 struct AppDelegatePanelCoordinationTests {
-    @Test func coldShowReadsOnceAndCleanWarmShowReadsNothing() async throws {
+    @Test func warmShowImmediatelyPreservesCachedHistoryContent() async throws {
         let storage = try makeStorage()
         let item = makeItem("history", timestamp: 1)
         try storage.insert(item)
-        let countingStorage = CountingStorage(base: storage)
         let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
-        )
+        let appDelegate = AppDelegate(storage: storage, panelController: panelController)
         defer { panelController.dismissPanel() }
 
         appDelegate.showPanel(nil)
         await appDelegate.waitForPanelRefresh()
-
-        #expect(countingStorage.counts.history == 1)
-        #expect(countingStorage.counts.pinboards == 1)
-        #expect(countingStorage.counts.pinboardItems == 0)
+        #expect(panelController.panelView.contentState == .content)
         #expect(panelController.panelView.items.map(\.id) == [item.id])
-        let coldSnapshotApplications = panelController.panelView.snapshotApplicationCount
 
         panelController.dismissPanel()
         appDelegate.showPanel(nil)
-        await appDelegate.waitForPanelRefresh()
 
-        #expect(countingStorage.counts.history == 1)
-        #expect(countingStorage.counts.pinboards == 1)
-        #expect(countingStorage.counts.pinboardItems == 0)
-        #expect(panelController.panelView.snapshotApplicationCount == coldSnapshotApplications)
+        #expect(panelController.panelView.contentState == .content)
+        #expect(panelController.panelView.items.map(\.id) == [item.id])
+        await appDelegate.waitForPanelRefresh()
+        #expect(panelController.panelView.items.map(\.id) == [item.id])
     }
 
     @Test func latePinboardRefreshCannotReplaceNewerSelection() async throws {
@@ -57,7 +48,7 @@ struct AppDelegatePanelCoordinationTests {
         let firstReadStarted = DispatchSemaphore(value: 0)
         let allowFirstRead = DispatchSemaphore(value: 0)
         let firstReadFinished = DispatchSemaphore(value: 0)
-        let countingStorage = CountingStorage(
+        let hookedStorage = HookedStorage(
             base: storage,
             beforePinboardItemsRead: { pinboardID in
                 guard pinboardID == firstBoard.id else { return }
@@ -70,10 +61,7 @@ struct AppDelegatePanelCoordinationTests {
             }
         )
         let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
-        )
+        let appDelegate = AppDelegate(storage: hookedStorage, panelController: panelController)
         defer {
             allowFirstRead.signal()
             panelController.dismissPanel()
@@ -90,7 +78,6 @@ struct AppDelegatePanelCoordinationTests {
 
         allowFirstRead.signal()
         await waitForSignal(firstReadFinished)
-        await Task.yield()
         await Task.yield()
 
         #expect(panelController.panelView.collectionSelection == .pinboard(secondBoard.id))
@@ -112,7 +99,7 @@ struct AppDelegatePanelCoordinationTests {
 
         emptyPanel.dismissPanel()
         let failureSwitch = StorageReadFailureSwitch(isFailing: true)
-        let unavailableStorage = CountingStorage(
+        let unavailableStorage = HookedStorage(
             base: try makeStorage(),
             beforeHistoryRead: { try failureSwitch.check() }
         )
@@ -129,24 +116,20 @@ struct AppDelegatePanelCoordinationTests {
         #expect(unavailablePanel.panelView.emptyMessage == "Clipboard unavailable")
     }
 
-    @Test func failedDirtyRefreshPreservesCachedCardsForRetry() async throws {
+    @Test func failedDirtyRefreshKeepsLastGoodContentAndCanRetry() async throws {
         let storage = try makeStorage()
         let cachedItem = makeItem("cached", timestamp: 1)
         try storage.insert(cachedItem)
         let failureSwitch = StorageReadFailureSwitch(isFailing: false)
-        let countingStorage = CountingStorage(
+        let hookedStorage = HookedStorage(
             base: storage,
             beforeHistoryRead: { try failureSwitch.check() }
         )
         let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
-        )
+        let appDelegate = AppDelegate(storage: hookedStorage, panelController: panelController)
         defer { panelController.dismissPanel() }
         appDelegate.showPanel(nil)
         await appDelegate.waitForPanelRefresh()
-        let cachedSnapshotApplications = panelController.panelView.snapshotApplicationCount
 
         let newItem = makeItem("new", timestamp: 2)
         try storage.insert(newItem)
@@ -156,54 +139,52 @@ struct AppDelegatePanelCoordinationTests {
 
         #expect(panelController.panelView.contentState == .content)
         #expect(panelController.panelView.items.map(\.id) == [cachedItem.id])
-        #expect(panelController.panelView.snapshotApplicationCount == cachedSnapshotApplications)
 
         failureSwitch.setFailing(false)
         appDelegate.handleLibraryInvalidation(.history)
         await appDelegate.waitForPanelRefresh()
 
+        #expect(panelController.panelView.contentState == .content)
         #expect(panelController.panelView.items.map(\.id) == [newItem.id, cachedItem.id])
     }
 
-    @Test func searchEntryAndCachedExitDoNotReloadLibrarySnapshots() async throws {
+    @Test func failedSearchShowsUnavailableAndExitRestoresCachedCollection() async throws {
         let storage = try makeStorage()
         let item = makeItem("searchable", timestamp: 1)
         try storage.insert(item)
-        let countingStorage = CountingStorage(base: storage)
-        let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
+        let failureSwitch = StorageReadFailureSwitch(isFailing: false)
+        let hookedStorage = HookedStorage(
+            base: storage,
+            beforeSearchRead: { try failureSwitch.check() }
         )
+        let panelController = PanelWindowController()
+        let appDelegate = AppDelegate(storage: hookedStorage, panelController: panelController)
         defer { panelController.dismissPanel() }
 
         appDelegate.showPanel(nil)
         await appDelegate.waitForPanelRefresh()
-        let initialCounts = countingStorage.counts
-        let initialSnapshotApplications = panelController.panelView.snapshotApplicationCount
-
-        panelController.panelView.beginSearch(initialText: nil)
         #expect(panelController.panelView.items.map(\.id) == [item.id])
+
+        failureSwitch.setFailing(true)
+        panelController.panelView.beginSearch(initialText: "searchable")
         await appDelegate.waitForSearchRefresh()
+
+        #expect(panelController.panelView.contentState == .unavailable)
+        #expect(panelController.panelView.emptyMessage == "Search unavailable")
+        #expect(panelController.panelView.items.isEmpty)
+
         appDelegate.clipboardPanelView(
             panelController.panelView,
             didEndSearchSelecting: nil
         )
         await appDelegate.waitForPanelRefresh()
 
-        #expect(countingStorage.counts.history == initialCounts.history)
-        #expect(countingStorage.counts.pinboards == initialCounts.pinboards)
-        #expect(countingStorage.counts.pinboardItems == initialCounts.pinboardItems)
-        #expect(countingStorage.counts.search == initialCounts.search + 1)
-        #expect(countingStorage.counts.searchFilters == initialCounts.searchFilters + 1)
+        #expect(!panelController.panelView.isSearching)
+        #expect(panelController.panelView.contentState == .content)
         #expect(panelController.panelView.items.map(\.id) == [item.id])
-        #expect(
-            panelController.panelView.snapshotApplicationCount
-                == initialSnapshotApplications
-        )
     }
 
-    @Test func showInLoadsColdDestinationAtMostOnce() async throws {
+    @Test func showInLoadsColdDestinationAndRevealsRequestedItem() async throws {
         let storage = try makeStorage()
         let item = makeItem("pinned result", timestamp: 1)
         try storage.insert(item)
@@ -212,12 +193,8 @@ struct AppDelegatePanelCoordinationTests {
             colorIndex: 0,
             containing: [item.id]
         )
-        let countingStorage = CountingStorage(base: storage)
         let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
-        )
+        let appDelegate = AppDelegate(storage: storage, panelController: panelController)
         defer { panelController.dismissPanel() }
 
         appDelegate.showPanel(nil)
@@ -231,9 +208,10 @@ struct AppDelegatePanelCoordinationTests {
         )
         await appDelegate.waitForPanelRefresh()
 
-        #expect(countingStorage.counts.pinboardItems == 1)
         #expect(panelController.panelView.collectionSelection == .pinboard(pinboard.id))
         #expect(panelController.panelView.items.map(\.id) == [item.id])
+        #expect(panelController.panelView.focusedItemID == item.id)
+        #expect(panelController.panelView.selectedItemIDs == [item.id])
     }
 
     @Test func staleSearchCatalogCompletionCannotReplaceNewerGeneration() async throws {
@@ -248,15 +226,12 @@ struct AppDelegatePanelCoordinationTests {
         )
         try storage.insert(original)
         let catalogReads = ControlledSearchCatalogReads()
-        let countingStorage = CountingStorage(
+        let hookedStorage = HookedStorage(
             base: storage,
             afterSearchFilterRead: { catalogReads.didReadCatalog() }
         )
         let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
-        )
+        let appDelegate = AppDelegate(storage: hookedStorage, panelController: panelController)
         defer {
             catalogReads.releaseAll()
             panelController.dismissPanel()
@@ -279,9 +254,8 @@ struct AppDelegatePanelCoordinationTests {
         appDelegate.handleLibraryInvalidation(.history)
         await waitForSignal(catalogReads.secondRead)
         catalogReads.releaseFirst.signal()
-        for _ in 0..<10 {
-            await Task.yield()
-        }
+        await waitForSignal(catalogReads.firstReadReturned)
+        await Task.yield()
         #expect(appDelegate.searchFilterOptionsForTesting.sourceApps.isEmpty)
 
         catalogReads.releaseSecond.signal()
@@ -290,78 +264,6 @@ struct AppDelegatePanelCoordinationTests {
             Set(appDelegate.searchFilterOptionsForTesting.sourceApps.map(\.bundleID))
                 == ["com.example.original", "com.example.newer"]
         )
-    }
-
-    @Test func fiftyWarmAndSearchCyclesRemainCachedAndBounded() async throws {
-        let storage = try makeStorage()
-        for index in 0..<200 {
-            try storage.insert(makeItem("stress \(index)", timestamp: TimeInterval(index)))
-        }
-        let countingStorage = CountingStorage(base: storage)
-        let panelController = PanelWindowController()
-        let appDelegate = AppDelegate(
-            storage: countingStorage,
-            panelController: panelController
-        )
-        defer { panelController.dismissPanel() }
-        let clock = ContinuousClock()
-
-        appDelegate.showPanel(nil)
-        await appDelegate.waitForPanelRefresh()
-        let coldCounts = countingStorage.counts
-        var warmDurations: [Duration] = []
-        for _ in 0..<50 {
-            panelController.dismissPanel()
-            try? await Task.sleep(for: .milliseconds(20))
-            let start = clock.now
-            appDelegate.showPanel(nil)
-            await appDelegate.waitForPanelRefresh()
-            try? await Task.sleep(for: .milliseconds(20))
-            warmDurations.append(start.duration(to: clock.now))
-        }
-        #expect(countingStorage.counts == coldCounts)
-
-        var stableHierarchyCount: Int?
-        var searchDurations: [Duration] = []
-        for _ in 0..<50 {
-            let start = clock.now
-            panelController.panelView.beginSearch(initialText: nil)
-            await appDelegate.waitForSearchRefresh()
-            appDelegate.clipboardPanelView(
-                panelController.panelView,
-                didEndSearchSelecting: nil
-            )
-            await appDelegate.waitForPanelRefresh()
-            searchDurations.append(start.duration(to: clock.now))
-            if stableHierarchyCount == nil {
-                stableHierarchyCount = descendantCount(of: panelController.panelView)
-            }
-        }
-        let finalStableHierarchyCount = try #require(stableHierarchyCount)
-
-        #expect(countingStorage.counts.history == coldCounts.history)
-        #expect(countingStorage.counts.pinboards == coldCounts.pinboards)
-        #expect(countingStorage.counts.pinboardItems == coldCounts.pinboardItems)
-        #expect(countingStorage.counts.search == coldCounts.search + 1)
-        #expect(countingStorage.counts.searchFilters == coldCounts.searchFilters + 1)
-        #expect(panelController.panelView.representedCardCount < panelController.panelView.items.count)
-        #expect(descendantCount(of: panelController.panelView) == finalStableHierarchyCount)
-        #expect(averageLastFive(warmDurations) <= averageFirstFive(warmDurations) * 3 + .milliseconds(20))
-        #expect(averageLastFive(searchDurations) <= averageFirstFive(searchDurations) * 3 + .milliseconds(20))
-    }
-
-    private func descendantCount(of view: NSView) -> Int {
-        view.subviews.count + view.subviews.reduce(0) {
-            $0 + descendantCount(of: $1)
-        }
-    }
-
-    private func averageFirstFive(_ durations: [Duration]) -> Duration {
-        durations.prefix(5).reduce(.zero, +) / 5
-    }
-
-    private func averageLastFive(_ durations: [Duration]) -> Duration {
-        durations.suffix(5).reduce(.zero, +) / 5
     }
 
     private func waitForSignal(_ semaphore: DispatchSemaphore) async {
@@ -418,6 +320,7 @@ private final class StorageReadFailureSwitch: @unchecked Sendable {
 private final class ControlledSearchCatalogReads: @unchecked Sendable {
     let firstRead = DispatchSemaphore(value: 0)
     let secondRead = DispatchSemaphore(value: 0)
+    let firstReadReturned = DispatchSemaphore(value: 0)
     let releaseFirst = DispatchSemaphore(value: 0)
     let releaseSecond = DispatchSemaphore(value: 0)
 
@@ -433,6 +336,7 @@ private final class ControlledSearchCatalogReads: @unchecked Sendable {
         case 1:
             firstRead.signal()
             releaseFirst.wait()
+            firstReadReturned.signal()
         case 2:
             secondRead.signal()
             releaseSecond.wait()

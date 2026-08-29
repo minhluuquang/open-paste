@@ -31,33 +31,38 @@ struct PinboardStorageTests {
         let first = makeItem("first", timestamp: 1)
         let second = makeItem("second", timestamp: 2)
         let third = makeItem("third", timestamp: 3)
-        let fourth = makeItem("fourth", timestamp: 4)
-        for item in [first, second, third, fourth] {
+        for item in [first, second, third] {
             try storage.insert(item)
         }
         let source = try storage.createPinboard(
             name: "Source",
             colorIndex: 0,
-            containing: [first.id, second.id, third.id]
+            containing: [first.id, second.id]
         )
         let destination = try storage.createPinboard(
             name: "Destination",
             colorIndex: 1,
-            containing: [fourth.id]
+            containing: [third.id]
         )
         let thirdBoard = try storage.createPinboard(name: "Third", colorIndex: 2, containing: [])
 
         try storage.moveItems([second.id, first.id], toPinboard: destination.id, at: nil)
-        #expect(try storage.fetchPinboardItems(pinboardID: source.id).map(\.id) == [third.id])
-        #expect(try storage.fetchPinboardItems(pinboardID: destination.id).map(\.id) == [fourth.id, second.id, first.id])
+        #expect(try storage.fetchPinboardItems(pinboardID: source.id).isEmpty)
+        #expect(
+            try storage.fetchPinboardItems(pinboardID: destination.id).map(\.id)
+                == [third.id, second.id, first.id])
 
-        try storage.moveItems([first.id, fourth.id], toPinboard: destination.id, at: 1)
-        #expect(try storage.fetchPinboardItems(pinboardID: destination.id).map(\.id) == [second.id, first.id, fourth.id])
+        try storage.moveItems([first.id, third.id], toPinboard: destination.id, at: 1)
+        #expect(
+            try storage.fetchPinboardItems(pinboardID: destination.id).map(\.id)
+                == [second.id, first.id, third.id])
 
         #expect(throws: SQLiteStorageError.invalidPinboardPosition) {
             try storage.moveItems([second.id], toPinboard: destination.id, at: 4)
         }
-        #expect(try storage.fetchPinboardItems(pinboardID: destination.id).map(\.id) == [second.id, first.id, fourth.id])
+        #expect(
+            try storage.fetchPinboardItems(pinboardID: destination.id).map(\.id)
+                == [second.id, first.id, third.id])
 
         try storage.movePinboard(id: thirdBoard.id, to: 0)
         let movedBoards = try storage.fetchPinboards()
@@ -178,22 +183,27 @@ struct PinboardStorageTests {
 
     @Test func permanentDeletionRemovesItemsEverywhereAndBoardDeletionRemovesContents() throws {
         let storage = try makeStorage()
-        let pinned = makeItem("pinned", timestamp: 1)
-        let remaining = makeItem("remaining", timestamp: 2)
-        try storage.insert(pinned)
-        try storage.insert(remaining)
-        let board = try storage.createPinboard(name: "Saved", colorIndex: 0, containing: [pinned.id])
+        let individuallyDeleted = makeItem("individual", timestamp: 1)
+        let boardDeleted = makeItem("board", timestamp: 2)
+        let unrelatedHistory = makeItem("unrelated", timestamp: 3)
+        for item in [individuallyDeleted, boardDeleted, unrelatedHistory] {
+            try storage.insert(item)
+        }
+        let board = try storage.createPinboard(
+            name: "Saved",
+            colorIndex: 0,
+            containing: [individuallyDeleted.id, boardDeleted.id]
+        )
 
-        try storage.deleteItems(ids: [pinned.id])
-        let visibleItemsAfterDeletion = try storage.fetchHistoryItems()
-        #expect(!visibleItemsAfterDeletion.contains(where: { $0.id == pinned.id }))
-        #expect(try storage.fetchPinboardItems(pinboardID: board.id).isEmpty)
+        try storage.deleteItems(ids: [individuallyDeleted.id])
+        #expect(
+            try storage.fetchHistoryItems().map(\.id) == [unrelatedHistory.id, boardDeleted.id])
+        #expect(try storage.fetchPinboardItems(pinboardID: board.id).map(\.id) == [boardDeleted.id])
 
-        try storage.moveItems([remaining.id], toPinboard: board.id, at: nil)
         try storage.deletePinboardAndItems(id: board.id)
         #expect(try storage.fetchPinboards().isEmpty)
-        #expect(try storage.fetchHistoryItems().isEmpty)
-        #expect(try storage.count() == 0)
+        #expect(try storage.fetchHistoryItems().map(\.id) == [unrelatedHistory.id])
+        #expect(try storage.count() == 1)
     }
 
     @Test func rejectsNewPinnedItemsForMissingPinboards() throws {

@@ -3,17 +3,9 @@ import Foundation
 @testable import OpenPasteCore
 
 struct ContentHasherTests {
-    @Test func sha256ProducesConsistentHex() {
-        let data = Data("hello".utf8)
-        let hash1 = ContentHasher.sha256Hex(data)
-        let hash2 = ContentHasher.sha256Hex(data)
-        #expect(hash1 == hash2)
-        #expect(hash1.count == 64)
-    }
+    @Test func sha256HexMatchesKnownVector() {
+        let hash = ContentHasher.sha256Hex(Data("hello".utf8))
 
-    @Test func differentDataProducesDifferentHashes() {
-        let hash1 = ContentHasher.sha256Hex(Data("hello".utf8))
-        let hash2 = ContentHasher.sha256Hex(Data("world".utf8))
-        #expect(hash1 != hash2)
+        #expect(hash == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
     }
 }

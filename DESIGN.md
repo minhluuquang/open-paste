@@ -100,21 +100,22 @@ Dynamic Type is respected on iOS. Font sizes above are baseline defaults; iOS sc
 
 ### The Bottom Shelf (macOS)
 
-A non-activating `NSPanel` slides up from the bottom of the active display showing a horizontal card carousel.
+An activating `NSPanel` slides up from the bottom of the active display showing a horizontal card carousel.
+
+- Clicking the OpenPaste menu bar icon toggles the shelf; right-clicking the icon opens capture and quit actions
+- The shelf traps keyboard focus while visible and dismisses when focus moves outside it
 
 - Newest item leftmost
 - Anchors to bottom of focused screen (follows multi-display)
-- Drag top edge to resize height (compact → medium → tall)
-- Compact Mode collapses to a thin strip showing only card top edges
 
 ### Panel Dimensions
 
 | Property | Value |
 |----------|-------|
-| Default size | Active display width × 250 pt |
-| Minimum height | Compact mode strip (~60pt) |
-| Maximum height | User-draggable, capped at 50% of screen height |
-| Card gap | 12pt |
+| Default size | Active display width × 295 pt |
+| Fixed height | 295 pt |
+| Card size | 240 × 225 pt |
+| Card gap | 16pt |
 | Panel padding | 16pt |
 
 ### iOS Layout
@@ -141,7 +142,7 @@ A non-activating `NSPanel` slides up from the bottom of the active display showi
 | Panel container | 12pt on the exposed top corners only |
 | Color swatch cards | Same as standard cards |
 
-Selected state: accent-color border (2pt) + subtle scale-up (1.03x).
+Selected state: accent-color border (3pt), with no scale or size change.
 
 ## Components
 
@@ -236,12 +237,12 @@ In-panel:
 
 ### Milestone 3 Implementation Notes
 
-- The non-activating bottom shelf uses active `.hudWindow` material with behind-window blending, clear window backing, 12pt rounded top corners, and a 250pt default height.
-- Double-clicking the top edge toggles Compact Mode; resizing remains capped at half the active screen height.
-- Showing the panel makes `ClipboardPanelView` first responder without activating OpenPaste; `Esc` orders the panel out.
+- The transient bottom shelf uses active `.hudWindow` material with behind-window blending, clear window backing, 12pt rounded top corners, and a fixed 295 pt height.
+- The panel has no resize handle or Compact Mode; its minimum and maximum sizes remain equal on the active display.
+- Showing the panel activates OpenPaste and makes `ClipboardPanelView` first responder. Losing key-window focus or pressing `Esc` orders the panel out.
 - Cards preserve click-to-paste and external drag representations. Internal item-ID drag payloads add tab drops, board-only carousel reordering, and one-board movement.
 - Multi-selection exists for pinboard management. Return, Quick Paste, and plain-text paste activate only the focused item.
-- Reduce Motion disables the existing card selection scale effect; pinboard selection and drag insertion markers add no animation.
+- Card selection uses a static 3pt accent border without scaling; pinboard selection and drag insertion markers add no animation.
 - Link previews continue using system globe placeholders until an offline metadata cache exists; no network requests are made.
 
 ### Empty States
@@ -268,6 +269,6 @@ In-panel:
 
 - Don't use fixed custom colors for content surfaces; source-app-derived header colors are allowed with a system-accent fallback.
 - Don't add third-party fonts
-- Don't steal focus from the user's current app
+- Don't leave focus in OpenPaste after the transient panel is dismissed
 - Don't show plain-text list rows where visual cards belong
 - Don't auto-trigger AI processing without explicit user action
